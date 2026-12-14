@@ -18,9 +18,11 @@ import { ClassSessionRecordsModule } from './class-session-records/class-session
 import { SessionFilesModule } from './session-files/session-files.module';
 import { IncidencesModule } from './incidences/incidences.module';
 import { OperationsModule } from './operations/operations.module';
+import { GeneradorModule } from './generador/generador.module';
 
 @Module({
   imports: [
+    GeneradorModule,
     ClassSessionRecordsModule, SessionFilesModule, IncidencesModule, OperationsModule,
     AreaModule, AreaCourseHourModule, CourseModule, SedeModule, ShiftModule,
     HourSessionModule, UsersModule, UserProfileModule, TeacherModule,

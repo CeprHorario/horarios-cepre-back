@@ -11,3 +11,4 @@ export {
   isAvailable,
   type AssignmentBlock,
 } from './validations';
+export type { Instancia } from './instancia';
