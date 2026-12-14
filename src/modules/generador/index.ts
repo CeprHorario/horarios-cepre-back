@@ -12,3 +12,9 @@ export {
   type AssignmentBlock,
 } from './validations';
 export type { Instancia } from './instancia';
+export type {
+  OpcionesAG,
+  ParametrosAG,
+  PesosAG,
+  ResultadoAG,
+} from './ag.types';
