@@ -50,6 +50,9 @@ function fixture(): Instancia {
         nombre: 'Docente',
         cursoId: 1,
         maxBloques: 2,
+        jobStatus: 'PartTime',
+        isCoordinator: false,
+        puntaje_evaluacion: null,
         bloquesAsignados: 0,
         disponibilidad: [
           { weekday: 'Lunes', startMinute: 480, endMinute: 565 },

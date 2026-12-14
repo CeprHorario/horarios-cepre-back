@@ -1,5 +1,6 @@
 import type { DatosAG } from './ag.constructor';
 import type { BloqueGenerado, EvaluacionAG, PlanSalones } from './ag.types';
+import { puntajesEfectivos } from './ag.scores';
 
 /** Menor costo es mejor. Huecos se expresa en minutos, descontando el descanso. */
 export function evaluarAptitud(
@@ -7,12 +8,23 @@ export function evaluarAptitud(
   plan: PlanSalones,
   horarios: readonly BloqueGenerado[],
 ): EvaluacionAG {
+  const scores = puntajesEfectivos(datos.instancia.docentes);
+  const bestByCourse = new Map<number, number>();
+  for (const teacher of datos.instancia.docentes)
+    bestByCourse.set(
+      teacher.cursoId,
+      Math.max(bestByCourse.get(teacher.cursoId) ?? 0, scores.get(teacher.id)!),
+    );
+  let puntajeEvaluacion = 0;
   const loads = new Map<string, number>(),
     rooms = new Map<string, Set<string>>();
   const agendas = new Map<string, BloqueGenerado[]>();
   for (const block of horarios) {
     const keys = [`salon:${block.classId}:${block.weekday}`];
     if (block.teacherId) {
+      const best = bestByCourse.get(block.cursoId) ?? 0;
+      if (best > 0)
+        puntajeEvaluacion += (best - (scores.get(block.teacherId) ?? 0)) / best;
       loads.set(block.teacherId, (loads.get(block.teacherId) ?? 0) + 1);
       const set = rooms.get(block.teacherId) ?? new Set<string>();
       set.add(block.classId);
@@ -53,6 +65,7 @@ export function evaluarAptitud(
       );
   }
   const metricas = {
+    puntajeEvaluacion,
     sinUbicar: plan.sinUbicar.reduce((sum, group) => sum + group.cantidad, 0),
     sinDocente: horarios.filter((block) => !block.teacherId).length,
     cargaPareja,

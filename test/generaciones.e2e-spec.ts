@@ -195,7 +195,13 @@ suite('Generaciones HTTP: permisos, persistencia y aprobación aislada', () => {
     await db().schedule.deleteMany();
     await db().teacher.update({
       where: { id: teacherId },
-      data: { scheduledHours: 0, maxHours: 2 },
+      data: {
+        scheduledHours: 0,
+        maxHours: 2,
+        puntajeEvaluacion: null,
+        jobStatus: 'PartTime',
+        isCoordinator: false,
+      },
     });
     await db().teacherAvailability.deleteMany();
     await db().teacherAvailability.create({
@@ -324,18 +330,59 @@ suite('Generaciones HTTP: permisos, persistencia y aprobación aislada', () => {
     expect(await snapshot()).toEqual(before);
   });
 
-  it('rechaza datos base obsoletos antes de escribir', async () => {
+  it.each([
+    { maxHours: 1 },
+    { puntajeEvaluacion: '17.1250' },
+    { jobStatus: 'FullTime' as const },
+    { isCoordinator: true },
+  ])('rechaza datos base obsoletos antes de escribir: %j', async (change) => {
     const job = await completed(),
       before = await snapshot();
     await db().teacher.update({
       where: { id: teacherId },
-      data: { maxHours: 1 },
+      data: change,
     });
     const response = await api('post', '/' + job.id + '/aprobar').expect(409);
     expect(body<{ code: string }>(response).code).toBe(
       'GENERATION_SOURCE_CHANGED',
     );
     expect(await snapshot()).toEqual(before);
+  });
+
+  it('persiste puntaje decimal nullable y lo serializa con dedicación y coordinación', async () => {
+    const before = await snapshot();
+    const original = await db().teacher.findUniqueOrThrow({
+      where: { id: teacherId },
+    });
+    expect(original.puntajeEvaluacion).toBeNull();
+    await db().teacher.update({
+      where: { id: teacherId },
+      data: {
+        puntajeEvaluacion: '17.1250',
+        jobStatus: 'FullTime',
+        isCoordinator: true,
+      },
+    });
+    let observed = false;
+    worker = (input, options) => {
+      expect(input.docentes.find((t) => t.id === teacherId)).toMatchObject({
+        puntaje_evaluacion: 17.125,
+        jobStatus: 'FullTime',
+        isCoordinator: true,
+      });
+      observed = true;
+      return Promise.resolve(generarAG(input, options));
+    };
+    await completed();
+    expect(observed).toBe(true);
+    expect(await snapshot()).toEqual(before);
+    for (const invalid of ['-1', 'NaN', 'Infinity'])
+      await expect(
+        fixture.pg.query(
+          `UPDATE "${fixture.schema}".teachers SET puntaje_evaluacion=$1 WHERE id=$2`,
+          [invalid, teacherId],
+        ),
+      ).rejects.toThrow();
   });
 
   it('impide roles no administradores aunque existan concesiones históricas', async () => {

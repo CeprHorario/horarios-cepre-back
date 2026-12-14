@@ -44,6 +44,10 @@ export interface Instancia {
     id: string;
     nombre: string;
     cursoId: number;
+    jobStatus: 'FullTime' | 'PartTime' | 'FreeTime';
+    isCoordinator: boolean;
+    /** Sin nota: el AG usa el promedio de notas conocidas del mismo curso; sin notas, 0. */
+    puntaje_evaluacion: number | null;
     /** null conserva la ausencia de configuración; nunca significa ilimitado. */
     maxBloques: number | null;
     bloquesAsignados: number;

@@ -22,6 +22,7 @@ class PesosGeneracionDto implements Partial<PesosAG> {
   @IsOptional() @IsNumber() @Min(0) cargaPareja?: number;
   @IsOptional() @IsNumber() @Min(0) huecos?: number;
   @IsOptional() @IsNumber() @Min(0) salonesPorDocente?: number;
+  @IsOptional() @IsNumber() @Min(0) puntajeEvaluacion?: number;
 }
 export class CrearGeneracionDto implements OpcionesAG {
   @IsOptional()

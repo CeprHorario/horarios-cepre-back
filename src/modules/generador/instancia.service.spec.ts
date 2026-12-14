@@ -18,6 +18,9 @@ function fixture(schema = 'proceso_prueba_2027') {
     id: 'teacher-a',
     courseId: 10,
     maxHours: 18,
+    jobStatus: 'FullTime',
+    isCoordinator: true,
+    puntajeEvaluacion: { toString: () => '17.1250' },
     scheduledHours: 99,
     user: { userProfile: { firstName: 'Ana', lastName: 'Prueba' } },
     availabilities: [
@@ -171,6 +174,9 @@ describe('InstanciaService: snapshot de solo lectura', () => {
         nombre: 'Ana Prueba',
         cursoId: 10,
         maxBloques: 18,
+        jobStatus: 'FullTime',
+        isCoordinator: true,
+        puntaje_evaluacion: 17.125,
         bloquesAsignados: 1,
         disponibilidad: [
           { weekday: 'Lunes', startMinute: 480, endMinute: 720 },

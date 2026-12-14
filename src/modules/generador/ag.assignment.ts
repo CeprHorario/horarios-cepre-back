@@ -7,6 +7,7 @@ import type {
 } from './ag.types';
 import { exceedsMaxLoad, hasTeacherConflict, isAvailable } from './validations';
 import { Aleatorio } from './ag.random';
+import { puntajesEfectivos } from './ag.scores';
 type InstanciaTeacher = DatosAG['instancia']['docentes'][number];
 
 function unidadesPorCurso(plan: PlanSalones): GrupoUbicado[] {
@@ -54,6 +55,12 @@ export function asignarDocentes(
   const occupied = new Map<string, BloqueGenerado[]>();
   const loads = new Map<string, number>();
   const fixedTeachers = new Map<string, string>();
+  const scores = puntajesEfectivos(datos.instancia.docentes);
+  const previousRooms = new Set(
+    datos.instancia.horarios
+      .filter((block) => block.teacherId)
+      .map((block) => `${block.teacherId}:${block.classId}`),
+  );
   for (const block of result)
     if (block.teacherId) {
       loads.set(block.teacherId, (loads.get(block.teacherId) ?? 0) + 1);
@@ -94,16 +101,33 @@ export function asignarDocentes(
   for (const group of groups) {
     const priorities = preferencias[group.salonId]?.[group.id] ?? [];
     const eligible = compatible(group);
-    // Reparación determinista: una prioridad inválida nunca produce una asignación inválida.
-    const ordered = [...eligible].sort((a, b) => {
-      const left = priorities.indexOf(a.id),
-        right = priorities.indexOf(b.id);
-      return (
-        (left < 0 ? Infinity : left) - (right < 0 ? Infinity : right) ||
-        (loads.get(a.id) ?? 0) - (loads.get(b.id) ?? 0) ||
-        a.id.localeCompare(b.id)
+    const sameRoom = (teacher: InstanciaTeacher) =>
+      previousRooms.has(`${teacher.id}:${group.salonId}`) ||
+      (occupied.get(teacher.id) ?? []).some(
+        (block) => block.classId === group.salonId,
       );
-    });
+    // Reparación determinista: una prioridad inválida nunca produce una asignación inválida.
+    const ordered = eligible
+      .filter(
+        (teacher) =>
+          !hasTeacherConflict(
+            group.bloques.map((block) => ({ ...block, teacherId: teacher.id })),
+            occupied.get(teacher.id) ?? [],
+          ),
+      )
+      .sort((a, b) => {
+        const left = priorities.indexOf(a.id),
+          right = priorities.indexOf(b.id);
+        return (
+          Number(b.jobStatus === 'FullTime') -
+            Number(a.jobStatus === 'FullTime') ||
+          scores.get(b.id)! - scores.get(a.id)! ||
+          Number(sameRoom(b)) - Number(sameRoom(a)) ||
+          (loads.get(a.id) ?? 0) - (loads.get(b.id) ?? 0) ||
+          (left < 0 ? Infinity : left) - (right < 0 ? Infinity : right) ||
+          a.id.localeCompare(b.id)
+        );
+      });
     let assigned: BloqueGenerado[] | undefined;
     for (const teacher of ordered) {
       const proposed = group.bloques.map((block) => ({

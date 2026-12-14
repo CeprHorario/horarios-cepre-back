@@ -28,6 +28,7 @@ export function parametrosAG(options: OpcionesAG = {}): ParametrosAG {
       cargaPareja: 1,
       huecos: 0.1,
       salonesPorDocente: 2,
+      puntajeEvaluacion: 1,
       ...options.pesos,
     },
   };

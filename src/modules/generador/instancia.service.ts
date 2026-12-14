@@ -109,6 +109,9 @@ export class InstanciaService {
             id: true,
             courseId: true,
             maxHours: true,
+            jobStatus: true,
+            isCoordinator: true,
+            puntajeEvaluacion: true,
             user: {
               select: {
                 userProfile: {
@@ -195,6 +198,12 @@ export class InstanciaService {
             .filter(Boolean)
             .join(' ') || docente.id,
         cursoId: docente.courseId,
+        jobStatus: docente.jobStatus,
+        isCoordinator: docente.isCoordinator,
+        puntaje_evaluacion:
+          docente.puntajeEvaluacion == null
+            ? null
+            : Number(docente.puntajeEvaluacion),
         maxBloques: docente.maxHours,
         bloquesAsignados: cargas.get(docente.id) ?? 0,
         disponibilidad: normalizeIntervals(docente.availabilities),

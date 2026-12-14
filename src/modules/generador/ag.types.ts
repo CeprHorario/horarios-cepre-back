@@ -11,6 +11,8 @@ export interface PesosAG {
   huecos: number;
   /** Suma de salones adicionales atendidos por cada docente (a partir del segundo). */
   salonesPorDocente: number;
+  /** Pérdida normalizada de puntaje por bloque respecto al mejor del curso. */
+  puntajeEvaluacion: number;
 }
 export interface OpcionesAG {
   semilla?: number | string;
@@ -71,6 +73,7 @@ export interface MetricasAG {
   cargaPareja: number;
   huecos: number;
   salonesPorDocente: number;
+  puntajeEvaluacion: number;
 }
 export interface EvaluacionAG {
   costo: number;

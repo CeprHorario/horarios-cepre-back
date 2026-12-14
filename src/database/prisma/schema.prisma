@@ -59,6 +59,7 @@ model Teacher {
   updatedAt         DateTime              @default(now()) @updatedAt @map("updated_at")
   isCoordinator     Boolean               @default(false) @map("is_coordinator")
   jobStatus         JobStatus             @map("job_status")
+  puntajeEvaluacion Decimal?              @map("puntaje_evaluacion") @db.Decimal(10, 4)
   schedules         Schedule[]
   availabilities    TeacherAvailability[]
   courses           Course                @relation(fields: [courseId], references: [id])
