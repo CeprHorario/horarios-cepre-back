@@ -9,7 +9,8 @@ import { ScheduleBaseDto, CreateScheduleDto, UpdateScheduleDto } from './dto';
 import { plainToInstance } from 'class-transformer';
 import { Weekday, Prisma } from '../../generated/prisma/client';
 import { Role } from '@modules/auth/decorators/authorization.decorator';
-import { covers, normalizeIntervals, overlaps, scheduleInterval } from './availability';
+import { normalizeIntervals, scheduleInterval } from './availability';
+import { exceedsMaxLoad, hasClassroomConflict, hasTeacherConflict, isAvailable, type AssignmentBlock } from '../generador';
 import { SaveAvailabilityDto } from './dto/availability.dto';
 import { compatibleClassroomsSql } from './compatibility.sql';
 import { ReplaceTeacherDto } from './dto/replace-teacher.dto';
@@ -198,7 +199,7 @@ export class ScheduleService {
 
     const { scheduledHours, maxHours, courseId } = teacher;
 
-    if (maxHours === null || scheduledHours >= maxHours) {
+    if (exceedsMaxLoad(scheduledHours, 1, maxHours)) {
       throw new Error('El profesor ha alcanzado su límite de horas');
     }
 
@@ -221,11 +222,10 @@ export class ScheduleService {
     }
 
     this.assertAssignmentCompatible(teacher, schedulesToAssign);
+    await this.assertClassroomCompatible(prisma, schedulesToAssign);
 
     const totalHoursToAdd = schedulesToAssign.length;
-    const newTotalScheduledHours = scheduledHours + totalHoursToAdd;
-
-    if (newTotalScheduledHours > maxHours) {
+    if (exceedsMaxLoad(scheduledHours, totalHoursToAdd, maxHours)) {
       throw new Error(
         'El profesor no tiene suficiente capacidad para asumir estos horarios',
       );
@@ -316,14 +316,30 @@ export class ScheduleService {
     teacher: Prisma.TeacherGetPayload<{ include: { schedules: { include: { hourSession: true } }; availabilities: true } }>,
     schedules: Prisma.ScheduleGetPayload<{ include: { hourSession: true } }>[],
   ) {
-    const occupied = teacher.schedules.map(scheduleInterval);
-    const requested = schedules.map(scheduleInterval);
-    for (const [index, interval] of requested.entries()) {
-      if (!covers(teacher.availabilities, interval))
-        throw new BadRequestException('El horario está fuera de la disponibilidad del docente');
-      if ([...occupied, ...requested.slice(0, index)].some((other) => overlaps(interval, other)))
-        throw new BadRequestException('El horario se cruza con otra clase del docente');
-    }
+    const occupied = teacher.schedules.map(schedule => this.assignmentBlock(schedule));
+    const requested = schedules.map(schedule => ({ ...this.assignmentBlock(schedule), teacherId: teacher.id }));
+    if (!isAvailable(teacher.availabilities, requested))
+      throw new BadRequestException('El horario está fuera de la disponibilidad del docente');
+    if (hasTeacherConflict(requested, occupied))
+      throw new BadRequestException('El horario se cruza con otra clase del docente');
+  }
+
+  private assignmentBlock(schedule: Prisma.ScheduleGetPayload<{ include: { hourSession: true } }>): AssignmentBlock {
+    return { ...scheduleInterval(schedule), classId: schedule.classId, teacherId: schedule.teacherId };
+  }
+
+  private async assertClassroomCompatible(tx: Prisma.TransactionClient, schedules: Prisma.ScheduleGetPayload<{ include: { hourSession: true } }>[]) {
+    // Excluir los propios bloques existentes evita autocruces al asignar o sustituir.
+    const existing = await tx.schedule.findMany({
+      where: {
+        classId: { in: [...new Set(schedules.map(schedule => schedule.classId))] },
+        weekday: { in: [...new Set(schedules.map(schedule => schedule.weekday))] },
+        id: { notIn: schedules.map(schedule => schedule.id) },
+      },
+      include: { hourSession: true },
+    });
+    if (hasClassroomConflict(schedules.map(schedule => this.assignmentBlock(schedule)), existing.map(schedule => this.assignmentBlock(schedule))))
+      throw new BadRequestException('El horario se cruza con otro bloque del salón');
   }
 
   async replaceTeacher(data: ReplaceTeacherDto) {
@@ -354,7 +370,8 @@ export class ScheduleService {
         if (previous.scheduledHours !== previousCount || teacher.scheduledHours !== teacher.schedules.length)
           throw new ConflictException('Las cargas registradas no coinciden con los horarios; no se cambió la asignación');
         this.assertAssignmentCompatible(teacher, schedules);
-        if (teacher.maxHours === null || teacher.scheduledHours + schedules.length > teacher.maxHours)
+        await this.assertClassroomCompatible(tx, schedules);
+        if (exceedsMaxLoad(teacher.scheduledHours, schedules.length, teacher.maxHours))
           throw new BadRequestException('El profesor no tiene suficiente capacidad para asumir estos horarios');
         const changed = await tx.schedule.updateMany({
           where: { id: { in: schedules.map((schedule) => schedule.id) }, teacherId: expectedTeacherId },
