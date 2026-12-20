@@ -4,6 +4,7 @@ export interface Environment {
   DATABASE_URL: string;
   REDIRECT_FRONT: string;
   DB_POOL_MAX: number;
+  DB_CONNECTION_TIMEOUT_MS: number;
   JWT_SECRET: string;
   JWT_EXPIRES_IN: number;
 }
@@ -107,6 +108,12 @@ export function validateEnvironment(
       environment.DB_POOL_MAX,
       5,
       100,
+    ),
+    DB_CONNECTION_TIMEOUT_MS: positiveInteger(
+      'DB_CONNECTION_TIMEOUT_MS',
+      environment.DB_CONNECTION_TIMEOUT_MS,
+      5000,
+      60000,
     ),
   };
 }

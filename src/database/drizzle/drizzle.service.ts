@@ -14,7 +14,10 @@ export class DrizzleService implements OnModuleDestroy {
     this.pool = new Pool({
       connectionString: config.getOrThrow<string>('DATABASE_URL'),
       max: config.getOrThrow<number>('DB_POOL_MAX'),
-      connectionTimeoutMillis: 5000,
+      connectionTimeoutMillis: config.get<number>(
+        'DB_CONNECTION_TIMEOUT_MS',
+        5000,
+      ),
       idleTimeoutMillis: 30000,
       options:
         '-c search_path=public -c statement_timeout=30000 -c lock_timeout=5000',

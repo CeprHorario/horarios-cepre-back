@@ -17,6 +17,7 @@ describe('Variables de entorno', () => {
       DATABASE_URL: databaseUrl,
       REDIRECT_FRONT: 'http://localhost:5173',
       DB_POOL_MAX: 5,
+      DB_CONNECTION_TIMEOUT_MS: 5000,
       JWT_SECRET: secret,
       JWT_EXPIRES_IN: 28800,
       FUTURE_SETTING: 'value',
@@ -29,9 +30,11 @@ describe('Variables de entorno', () => {
       JWT_SECRET: secret,
       PORT: '8081',
       DB_POOL_MAX: '3',
+      DB_CONNECTION_TIMEOUT_MS: '20000',
     });
     expect(config.PORT).toBe(8081);
     expect(config.DB_POOL_MAX).toBe(3);
+    expect(config.DB_CONNECTION_TIMEOUT_MS).toBe(20000);
   });
 
   it.each([undefined, '', 'https://example.com'])(
@@ -47,6 +50,7 @@ describe('Variables de entorno', () => {
     for (const overrides of [
       { PORT: '0' },
       { DB_POOL_MAX: '-1' },
+      { DB_CONNECTION_TIMEOUT_MS: '0' },
       { NODE_ENV: 'unknown' },
       { REDIRECT_FRONT: 'javascript:alert(1)' },
       { REDIRECT_FRONT: 'https://storage.googleapis.com/my-bucket/index.html' },
