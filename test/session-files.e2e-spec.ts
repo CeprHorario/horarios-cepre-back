@@ -207,7 +207,14 @@ suite('Session files (PostgreSQL + fake GCS)', () => {
       ).initialFileId,
     ).toBeNull();
     const downloaded = await content(first.id).expect(200);
-    expect(downloaded.body).toEqual(pngFixture());
+    // El servidor re-codifica toda captura nueva a WebP.
+    expect(downloaded.headers['content-type']).toContain('image/webp');
+    const stored = Buffer.from(downloaded.body as Buffer);
+    expect(stored.toString('latin1', 0, 4)).toBe('RIFF');
+    expect(stored.toString('latin1', 8, 12)).toBe('WEBP');
+    expect(downloaded.headers['content-disposition']).toContain(
+      'filename="capture.webp"',
+    );
     expect(downloaded.headers['cache-control']).toBe('private, no-store');
     expect(downloaded.headers['x-content-type-options']).toBe('nosniff');
     expect(
@@ -774,7 +781,15 @@ suite('Session files (PostgreSQL + fake GCS)', () => {
       .expect(400);
     for (const [bytes, contentType, status] of [
       [Buffer.from('<svg/>'), 'image/png', 400],
-      [pngFixture(), 'image/jpeg', 400],
+      // GIF: no se acepta (el MIME ya no decide; se decide por el contenido).
+      [
+        Buffer.from(
+          'R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==',
+          'base64',
+        ),
+        'image/gif',
+        400,
+      ],
       [Buffer.alloc(10 * 1024 * 1024 + 1), 'image/png', 413],
     ] as const) {
       await request(server())

@@ -21,7 +21,10 @@ import {
   ThumbnailReferenceDto,
 } from './session-files.dto';
 import { VersionDto } from '../class-session-records/session.dto';
-import { validateSessionFile } from './session-file.validation';
+import {
+  normalizeSessionImage,
+  SESSION_IMAGE_TYPE,
+} from './session-file.validation';
 import { SessionObjectStorage } from './session-object-storage.service';
 
 @Injectable()
@@ -40,7 +43,7 @@ export class SessionFilesService {
     administrative = false,
     reason?: string,
   ) {
-    const file = validateSessionFile(input);
+    const file = await normalizeSessionImage(input);
     const { client, schema, actor } = await this.records.context(principal);
     if (administrative || actor.role === Role.ADMIN) {
       this.records.admin(actor);
@@ -72,9 +75,9 @@ export class SessionFilesService {
             id,
             recordId,
             bucket,
-            objectName: `session-files/${schema}/${recordId}/${id}.png`,
+            objectName: `session-files/${schema}/${recordId}/${id}.webp`,
             originalName: file.originalname,
-            contentType: 'image/png',
+            contentType: SESSION_IMAGE_TYPE,
             size: file.buffer.length,
             checksum,
             uploadedBy: json(actor),
@@ -100,6 +103,7 @@ export class SessionFilesService {
         pending.objectName,
         file.buffer,
         checksum,
+        SESSION_IMAGE_TYPE,
       );
     } catch {
       await this.failUpload(client, actor, pending, reason);

@@ -1,18 +1,20 @@
 import { BadRequestException, PayloadTooLargeException } from '@nestjs/common';
-import { inflateSync } from 'node:zlib';
+import sharp from 'sharp';
 import type {} from 'multer';
 
 export const MAX_SESSION_FILE_SIZE = 10 * 1024 * 1024;
-
-function crc32(bytes: Buffer): number {
-  let crc = 0xffffffff;
-  for (const byte of bytes) {
-    crc ^= byte;
-    for (let bit = 0; bit < 8; bit++)
-      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
-  }
-  return (crc ^ 0xffffffff) >>> 0;
-}
+export const MAX_SESSION_IMAGE_SIDE = 4096;
+/** Toda captura nueva se guarda como WebP; las antiguas conservan su content_type (PNG). */
+export const SESSION_IMAGE_TYPE = 'image/webp';
+const WEBP_QUALITY = 90;
+/** Formatos que se decodifican (AVIF llega como heif con compresión av1). */
+const ACCEPTED_FORMATS = new Set(['png', 'jpeg', 'webp', 'tiff', 'heif']);
+/** Límites de decodificación: acotan memoria y tiempo frente a imágenes manipuladas. */
+const DECODE = {
+  limitInputPixels: MAX_SESSION_IMAGE_SIDE * MAX_SESSION_IMAGE_SIDE,
+  failOn: 'error' as const,
+  sequentialRead: true,
+};
 
 const REPLACEMENT = String.fromCharCode(0xfffd);
 
@@ -26,110 +28,115 @@ export function sessionFileName(raw: string): string {
   const name = utf8.includes(REPLACEMENT) ? raw : utf8;
   let base = name
     .normalize('NFC')
-    .replace(/\.png$/i, '')
+    .replace(/\.(png|jpe?g|webp|gif|bmp|avif|tiff?|heic)$/i, '')
     .replace(/[^\p{L}\p{N} _.-]+/gu, '_')
     .replace(/_+/g, '_')
     .replace(/^[\s._-]+|[\s._-]+$/g, '');
   if (!base) base = 'captura';
-  while (Buffer.byteLength(`${base}.png`) > 180) base = base.slice(0, -1);
-  return `${base}.png`;
+  while (Buffer.byteLength(`${base}.webp`) > 180) base = base.slice(0, -1);
+  return `${base}.webp`;
 }
 
-// ponytail: static, non-interlaced 8-bit PNG, <=4096px/axis, 4096 chunks, 64MiB decoded.
-// Add other formats only with equivalent bounded structural validation (not MIME sniffing).
-export function validateSessionFile(
+/** Rechazos que se reconocen por la cabecera, antes de entregar bytes al decodificador. */
+function rejectedByHeader(bytes: Buffer): string | null {
+  const ascii = (from: number, to: number) =>
+    bytes.toString('latin1', from, Math.min(to, bytes.length));
+  if (/^GIF8[79]a$/.test(ascii(0, 6)))
+    return 'No se aceptan GIF. Sube una captura PNG, JPG o WebP';
+  if (ascii(0, 4) === '%PDF')
+    return 'Es un PDF, no una imagen. Sube una captura de la clase';
+  if (ascii(4, 8) === 'ftyp') {
+    const brand = ascii(8, 12);
+    if (
+      ['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'mif1', 'msf1'].includes(
+        brand,
+      )
+    )
+      return 'La imagen está en formato HEIC (iPhone). Expórtala como JPG o PNG';
+  }
+  const start =
+    bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
+  const text = ascii(start, start + 256)
+    .trimStart()
+    .toLowerCase();
+  if (
+    text.startsWith('<svg') ||
+    (text.startsWith('<?xml') && text.includes('<svg'))
+  )
+    return 'Un SVG no es una captura. Sube una imagen PNG, JPG o WebP';
+  return null;
+}
+
+const invalidImage = () =>
+  new BadRequestException(
+    'Imagen dañada o formato no admitido. Sube una captura PNG, JPG o WebP',
+  );
+
+/**
+ * Decide por el contenido (no por la extensión ni el MIME): decodifica con límites, aplica la
+ * orientación EXIF, descarta metadatos y re-codifica a WebP. Así cualquier captura válida
+ * (PNG de cualquier tipo, JPG, WebP, AVIF, TIFF) queda guardada en un único formato.
+ */
+export async function normalizeSessionImage(
   file?: Express.Multer.File,
-): Express.Multer.File {
+): Promise<Express.Multer.File> {
   if (!file || !Buffer.isBuffer(file.buffer) || !file.buffer.length)
-    throw new BadRequestException('Se requiere una imagen PNG');
+    throw new BadRequestException('Se requiere una imagen');
   if (
     file.size > MAX_SESSION_FILE_SIZE ||
     file.buffer.length > MAX_SESSION_FILE_SIZE
   )
     throw new PayloadTooLargeException('Máximo 10 MiB');
-  if (file.size !== file.buffer.length || file.mimetype !== 'image/png')
-    throw new BadRequestException(
-      'Tamaño o tipo de archivo inválido: se requiere PNG',
-    );
-  file.originalname = sessionFileName(file.originalname ?? '');
+  if (file.size !== file.buffer.length)
+    throw new BadRequestException('Tamaño de archivo inválido');
+  const header = rejectedByHeader(file.buffer);
+  if (header) throw new BadRequestException(header);
+  let meta: sharp.Metadata;
   try {
-    const bytes = file.buffer;
-    if (!bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')))
-      throw new Error();
-    let chunks = 0;
-    let offset = 8,
-      width = 0,
-      height = 0,
-      channels = 0,
-      ended = false,
-      imageEnded = false;
-    const image: Buffer[] = [];
-    const ancillary = new Map([
-      ['sRGB', 1],
-      ['gAMA', 4],
-      ['cHRM', 32],
-      ['pHYs', 9],
-    ]);
-    while (offset < bytes.length) {
-      if (++chunks > 4096) throw new Error();
-      if (offset + 12 > bytes.length || ended) throw new Error();
-      const length = bytes.readUInt32BE(offset);
-      const end = offset + 12 + length;
-      if (end > bytes.length) throw new Error();
-      const type = bytes.toString('latin1', offset + 4, offset + 8);
-      if (
-        crc32(bytes.subarray(offset + 4, end - 4)) !==
-        bytes.readUInt32BE(end - 4)
-      )
-        throw new Error();
-      const data = bytes.subarray(offset + 8, end - 4);
-      if (!width && type !== 'IHDR') throw new Error();
-      if (type === 'IHDR') {
-        if (width || length !== 13) throw new Error();
-        width = data.readUInt32BE(0);
-        height = data.readUInt32BE(4);
-        channels = ({ 0: 1, 2: 3, 4: 2, 6: 4 } as Record<number, number>)[
-          data[9]
-        ];
-        if (
-          !width ||
-          !height ||
-          width > 4096 ||
-          height > 4096 ||
-          !channels ||
-          data[8] !== 8 ||
-          data[10] ||
-          data[11] ||
-          data[12]
-        )
-          throw new Error();
-      } else if (type === 'IDAT') {
-        if (imageEnded) throw new Error();
-        image.push(data);
-      } else if (type === 'IEND') {
-        if (length || !image.length) throw new Error();
-        ended = true;
-      } else {
-        if (image.length || ancillary.get(type) !== length) throw new Error();
-        ancillary.delete(type);
-      }
-      if (image.length && type !== 'IDAT') imageEnded = true;
-      offset = end;
-    }
-    const stride = width * channels + 1,
-      decodedSize = stride * height;
-    if (!ended || !decodedSize || decodedSize > 64 * 1024 * 1024)
-      throw new Error();
-    const decoded = inflateSync(Buffer.concat(image), {
-      maxOutputLength: decodedSize,
-    });
-    if (decoded.length !== decodedSize) throw new Error();
-    for (let row = 0; row < height; row++)
-      if (decoded[row * stride] > 4) throw new Error();
+    meta = await sharp(file.buffer, DECODE).metadata();
   } catch {
-    throw new BadRequestException(
-      'PNG inválido o formato no admitido (8 bits, sin entrelazado, máximo 4096 px)',
-    );
+    throw invalidImage();
   }
-  return file;
+  if (!meta.format || !ACCEPTED_FORMATS.has(meta.format))
+    throw new BadRequestException(
+      'Formato no admitido. Sube una captura PNG, JPG o WebP',
+    );
+  if (meta.format === 'heif' && meta.compression !== 'av1')
+    throw new BadRequestException(
+      'La imagen está en formato HEIC (iPhone). Expórtala como JPG o PNG',
+    );
+  if ((meta.pages ?? 1) > 1)
+    throw new BadRequestException(
+      'No se aceptan imágenes animadas ni de varias páginas',
+    );
+  if (
+    !meta.width ||
+    !meta.height ||
+    meta.width > MAX_SESSION_IMAGE_SIDE ||
+    meta.height > MAX_SESSION_IMAGE_SIDE
+  )
+    throw new BadRequestException(
+      `La imagen debe tener como máximo ${MAX_SESSION_IMAGE_SIDE} px por eje`,
+    );
+  let data: Buffer;
+  try {
+    data = await sharp(file.buffer, DECODE)
+      .rotate()
+      .webp({ quality: WEBP_QUALITY })
+      .timeout({ seconds: 10 })
+      .toBuffer();
+  } catch {
+    throw invalidImage();
+  }
+  if (data.length > MAX_SESSION_FILE_SIZE)
+    throw new PayloadTooLargeException(
+      'Convertida a WebP supera 10 MiB. Recorta la captura',
+    );
+  return {
+    ...file,
+    buffer: data,
+    size: data.length,
+    mimetype: SESSION_IMAGE_TYPE,
+    originalname: sessionFileName(file.originalname ?? ''),
+  };
 }

@@ -119,7 +119,8 @@ export class SessionFilesController {
     return new StreamableFile(bytes, {
       type: file.contentType,
       length: bytes.length,
-      disposition: `attachment; filename="capture.png"; filename*=UTF-8''${encodeURIComponent(file.originalName)}`,
+      // Capturas antiguas en PNG y nuevas en WebP: la extensión sigue al content_type guardado.
+      disposition: `attachment; filename="capture.${file.contentType === 'image/png' ? 'png' : 'webp'}"; filename*=UTF-8''${encodeURIComponent(file.originalName)}`,
     });
   }
 
