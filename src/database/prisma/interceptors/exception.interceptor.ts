@@ -2,7 +2,7 @@ import {
   Injectable, NestInterceptor, ExecutionContext, CallHandler,
   NotFoundException, ConflictException, BadRequestException,
   InternalServerErrorException, HttpException,
-  ForbiddenException,
+  ForbiddenException, Logger,
 } from '@nestjs/common';
 import { Observable, catchError } from 'rxjs';
 import { Prisma } from '../../../generated/prisma/client';
@@ -11,6 +11,7 @@ import { RequestContext } from '../../schema-manager/request-context';
 
 @Injectable()
 export class PrismaExceptionInterceptor implements NestInterceptor {
+  private readonly logger = new Logger(PrismaExceptionInterceptor.name);
   constructor(private readonly prisma: PrismaService, private readonly context: RequestContext) {}
 
   // Prisma 7 pg reports the index; v0 exposed SQL columns, including compound keys.
@@ -51,6 +52,8 @@ export class PrismaExceptionInterceptor implements NestInterceptor {
           case 'P2003':
             throw new BadRequestException(`Related ${typeof error.meta?.field_name === 'string' ? error.meta.field_name : constraint?.index ? `${constraint.index} (index)` : 'field'} not found or invalid`);
           default:
+            // Keep the client message generic, but leave the cause in the logs.
+            this.logger.error(`Prisma ${error.code}: ${error.message.slice(0, 500)}`);
             throw new InternalServerErrorException('Database error occurred, please contact an administrator.');
         }
       }

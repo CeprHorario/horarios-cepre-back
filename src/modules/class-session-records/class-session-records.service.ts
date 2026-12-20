@@ -109,7 +109,9 @@ export class ClassSessionRecordsService {
         await tx.$queryRaw`SELECT set_config('search_path',${`"${schema}"`},true)`;
         return work(tx);
       },
-      { timeout },
+      // Prisma's default maxWait (2s) fails under a small, busy pool before the
+      // pool's own connection timeout applies.
+      { timeout, maxWait: 15000 },
     );
   }
 

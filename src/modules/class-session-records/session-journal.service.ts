@@ -196,7 +196,28 @@ export class SessionJournalService {
   ) {
     const now = await this.records.transaction(client, schema, tx => this.records.now(tx));
     if (date !== limaDate(now)) throw new BadRequestException('Solo se materializa la jornada actual; no reconstruir historia con horario vigente');
-    return this.materializeDate(client, schema, date, actor);
+    // Every workspace read triggers this; share one run per schema/date and skip
+    // repeats for a minute so concurrent readers do not exhaust the pool.
+    const key = `${schema}:${date}`;
+    const cached = this.materialized.get(key);
+    if (cached && (cached.pending || Date.now() - cached.at < 60000)) return cached.result;
+    const result = this.materializeDate(client, schema, date, actor);
+    const entry = { at: Date.now(), pending: true, result };
+    this.materialized.set(key, entry);
+    try {
+      await result;
+      entry.at = Date.now();
+      entry.pending = false;
+      return result;
+    } catch (error) {
+      this.materialized.delete(key);
+      throw error;
+    }
+  }
+  private readonly materialized = new Map<string, { at: number; pending: boolean; result: Promise<{ created: number }> }>();
+  /** Forget cached runs after configuration or week changes. */
+  forgetMaterialized(schema: string) {
+    for (const key of this.materialized.keys()) if (key.startsWith(`${schema}:`)) this.materialized.delete(key);
   }
 
   private async planningInTx(tx: SessionTx) {
@@ -256,7 +277,7 @@ export class SessionJournalService {
       await tx.$executeRaw`INSERT INTO session_week_plan_events(week_start,actor,after_value) VALUES(${new Date(from)}::date,${JSON.stringify(actor)}::jsonb,${JSON.stringify({action:'GENERATED',days})}::jsonb)`;
       if(plan?.advanced_weekday&&plusDays(from,-1)>=today)await this.notifyWeekAdvance(tx,schema,from,plan.advanced_weekday);
       return {from,to,created:days.reduce((n,d)=>n+d.created,0),alreadyGenerated:false,days};
-    },60000);
+    },60000).finally(()=>this.forgetMaterialized(schema));
   }
 
   async ensureWeeklyGeneration(client:PrismaClient,schema:string) {
@@ -1037,6 +1058,6 @@ export class SessionJournalService {
         reason,
       );
       return updated;
-    });
+    }).finally(() => this.forgetMaterialized(actor.schema));
   }
 }
