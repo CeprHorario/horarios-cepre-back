@@ -5,6 +5,7 @@ import {
 } from '../../../test/helpers/session-files-fixtures';
 import {
   MAX_SESSION_FILE_SIZE,
+  sessionFileName,
   validateSessionFile,
 } from './session-file.validation';
 
@@ -20,17 +21,25 @@ describe('Session file validation', () => {
     },
   );
   it.each([
-    '../image.png',
-    'evil.svg',
-    '.hidden.png',
-    'a\r\nb.png',
-    'a/b.png',
-    'a\\b.png',
-    `${'a'.repeat(180)}.png`,
-  ])('rejects filename %s', (originalname) => {
-    expect(() => validateSessionFile(uploadFixture({ originalname }))).toThrow(
-      BadRequestException,
+    ['Captura de pantalla (456).png', 'Captura de pantalla _456.png'],
+    ['../image.png', 'image.png'],
+    ['evil.svg', 'evil.svg.png'],
+    ['.hidden.png', 'hidden.png'],
+    ['a\r\nb.png', 'a_b.png'],
+    ['a/b.png', 'a_b.png'],
+    ['a\\b.png', 'a_b.png'],
+    ['()', 'captura.png'],
+    [`${'a'.repeat(180)}.png`, `${'a'.repeat(176)}.png`],
+  ])('limpia el nombre %j sin rechazar el PNG', (originalname, expected) => {
+    expect(
+      validateSessionFile(uploadFixture({ originalname })).originalname,
+    ).toBe(expected);
+  });
+  it('recupera nombres UTF-8 que multer entrega como latin1', () => {
+    const originalname = Buffer.from('Clase de matemáticas ñ.png').toString(
+      'latin1',
     );
+    expect(sessionFileName(originalname)).toBe('Clase de matemáticas ñ.png');
   });
   it('rejects missing files, forged MIME, forged length, invalid CRC, trailing bytes and decompression bombs', () => {
     expect(() => validateSessionFile()).toThrow(BadRequestException);

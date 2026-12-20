@@ -53,10 +53,15 @@ export async function assertAdvanceNoConflicts(tx: SessionTx, academic: string, 
   if (requestCollision) throw new BadRequestException('Un docente o monitor ya tiene un reemplazo autorizado en el domingo de destino');
 }
 
-/** Weekly duties and availability follow the selected academic day on the execution Sunday. */
-export function availabilityWeekday(date: string) {
-  const day = new Date(date+'T12:00:00Z').getUTCDay();
+/**
+ * Weekly duties and availability follow the selected academic day on the execution Sunday.
+ * A Part executed in advance knows its academic date: use it directly, so the check never
+ * falls back to Sunday (teachers register no Sunday availability) when the week plan lookup misses.
+ */
+export function availabilityWeekday(date: string, academicDate?: string | null) {
   const codes=['SUNDAY','MONDAY','TUESDAY','WEDNESDAY','THURSDAY','FRIDAY','SATURDAY'];
+  if(academicDate)return Prisma.sql`${codes[new Date(academicDate+'T12:00:00Z').getUTCDay()]}`;
+  const day = new Date(date+'T12:00:00Z').getUTCDay();
   if(day!==0)return Prisma.sql`${codes[day]}`;
   return Prisma.sql`COALESCE((SELECT CASE advanced_weekday WHEN 1 THEN 'MONDAY' WHEN 2 THEN 'TUESDAY' WHEN 3 THEN 'WEDNESDAY' WHEN 4 THEN 'THURSDAY' WHEN 5 THEN 'FRIDAY' WHEN 6 THEN 'SATURDAY' END FROM session_week_plans WHERE week_start=${new Date(plusDays(date,1))}::date), 'SUNDAY')`;
 }

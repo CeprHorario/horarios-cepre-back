@@ -14,6 +14,27 @@ function crc32(bytes: Buffer): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
+const REPLACEMENT = String.fromCharCode(0xfffd);
+
+/**
+ * Nombre descriptivo seguro para guardar como metadato (el objeto usa el id, no este nombre).
+ * Multer entrega el nombre en latin1: se recupera UTF-8 cuando es válido. Los nombres por
+ * defecto de Windows, como "Captura de pantalla (456).png", se limpian en vez de rechazarse.
+ */
+export function sessionFileName(raw: string): string {
+  const utf8 = Buffer.from(raw, 'latin1').toString('utf8');
+  const name = utf8.includes(REPLACEMENT) ? raw : utf8;
+  let base = name
+    .normalize('NFC')
+    .replace(/\.png$/i, '')
+    .replace(/[^\p{L}\p{N} _.-]+/gu, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[\s._-]+|[\s._-]+$/g, '');
+  if (!base) base = 'captura';
+  while (Buffer.byteLength(`${base}.png`) > 180) base = base.slice(0, -1);
+  return `${base}.png`;
+}
+
 // ponytail: static, non-interlaced 8-bit PNG, <=4096px/axis, 4096 chunks, 64MiB decoded.
 // Add other formats only with equivalent bounded structural validation (not MIME sniffing).
 export function validateSessionFile(
@@ -26,15 +47,11 @@ export function validateSessionFile(
     file.buffer.length > MAX_SESSION_FILE_SIZE
   )
     throw new PayloadTooLargeException('Máximo 10 MiB');
-  if (
-    file.size !== file.buffer.length ||
-    file.mimetype !== 'image/png' ||
-    !/^[\p{L}\p{N} _.-]+\.png$/iu.test(file.originalname) ||
-    Buffer.byteLength(file.originalname) > 180 ||
-    file.originalname.startsWith('.')
-  ) {
-    throw new BadRequestException('Nombre, tamaño o MIME de PNG inválido');
-  }
+  if (file.size !== file.buffer.length || file.mimetype !== 'image/png')
+    throw new BadRequestException(
+      'Tamaño o tipo de archivo inválido: se requiere PNG',
+    );
+  file.originalname = sessionFileName(file.originalname ?? '');
   try {
     const bytes = file.buffer;
     if (!bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')))
