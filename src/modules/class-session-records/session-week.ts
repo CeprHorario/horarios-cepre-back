@@ -14,10 +14,22 @@ export function operationalMonday(date: string): string {
 }
 export const weekDays = ['Domingo','Lunes','Martes','Miercoles','Jueves','Viernes','Sabado'] as const;
 export interface WeekPlan { week_start: Date; advanced_weekday: number|null; version: number; generated_at: Date|null }
-export async function weekCutoff(tx: SessionTx, monday: string): Promise<Date> {
-  const [row] = await tx.$queryRaw<{time:string|null}[]>`SELECT max(GREATEST(s.end_time,h.end_time))::text AS time FROM shifts s JOIN hour_sessions h ON h.shift_id=s.id`;
-  if (!row?.time) throw new BadRequestException('Configura las horas de los turnos antes de planificar la semana');
-  return new Date(`${plusDays(monday,-2)}T${row.time}-05:00`);
+export async function advanceWindow(tx: SessionTx, monday: string, now: Date) {
+  const config = await tx.sessionOperationalConfig.findUniqueOrThrow({where:{id:1}});
+  const scheduled = await tx.$queryRaw<{weekday:string; first:string}[]>`
+    SELECT s.weekday::text AS weekday, min(h.start_time)::text AS first
+    FROM schedules s JOIN hour_sessions h ON h.id=s.hour_session_id
+    WHERE s.weekday<>'SUNDAY' GROUP BY s.weekday`;
+  const sunday = plusDays(monday,-1);
+  const days = ['MONDAY','TUESDAY','WEDNESDAY','THURSDAY','FRIDAY','SATURDAY'].flatMap((code,index) => {
+    const block = scheduled.find(row => row.weekday === code);
+    const academicDate = plusDays(monday,index);
+    if (!block || !config.startsOn || !config.endsOn || new Date(academicDate)<config.startsOn || new Date(academicDate)>config.endsOn) return [];
+    const cutoff = new Date(Date.parse(`${sunday}T${block.first}-05:00`) - 3600000);
+    return [{weekday:index+1, label:weekDays[index+1], academicDate, cutoff:cutoff.toISOString(), canChoose:config.enabled && now<cutoff}];
+  });
+  const cutoff = days.length ? days.map(day=>day.cutoff).sort().at(-1)! : new Date(`${sunday}T00:00:00-05:00`).toISOString();
+  return {days, cutoff, sunday};
 }
 export async function findWeekPlan(tx: SessionTx, monday: string): Promise<WeekPlan|undefined> {
   const [row] = await tx.$queryRaw<WeekPlan[]>`SELECT week_start,advanced_weekday,version,generated_at FROM session_week_plans WHERE week_start=${new Date(monday)}::date`;

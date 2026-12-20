@@ -33,7 +33,7 @@ export class VersionDto {
 export class WeekAdvanceDto {
   @Matches(/^\d{4}-\d{2}-\d{2}$/) @IsDateString() weekStart: string;
   @IsInt() @Min(0) expectedVersion: number;
-  @ValidateIf((_object, value: unknown) => value !== null) @IsInt() @Min(1) @Max(6) weekday: number|null;
+  @IsInt() @Min(1) @Max(6) weekday: number;
 }
 export class ReasonDto extends VersionDto {
   @ApiProperty()

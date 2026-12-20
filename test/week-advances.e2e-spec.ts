@@ -13,10 +13,10 @@ const suite=process.env.TEST_DATABASE_URL?describe:describe.skip;
 suite('Adelanto de un día académico al domingo previo',()=>{
  const f=new SessionFilesFixture();let journal:SessionJournalService,records:ClassSessionRecordsService,operations:OperationsService;
  let clock:Awaited<ReturnType<typeof installPartTestClock>>;
- const schemas={assertAvailable:async()=>undefined} as unknown as SchemaManagerService;
+ const schemas={assertAvailable:()=>Promise.resolve()} as unknown as SchemaManagerService;
  const run=<T>(_role:string,work:()=>Promise<T>)=>f.context.run({schema:f.schema,routing:{adminSchema:f.schema,userSchema:f.schema}},work);
  const plan=()=>run('admin',()=>journal.weeklyPlanning(f.principals.admin));
- const choose=(weekday:number|null,expectedVersion:number)=>run('admin',()=>journal.chooseWeekAdvance(f.principals.admin,{weekStart:'2026-11-23',weekday,expectedVersion}));
+ const choose=(weekday:number,expectedVersion:number)=>run('admin',()=>journal.chooseWeekAdvance(f.principals.admin,{weekStart:'2026-11-23',weekday,expectedVersion}));
  beforeAll(async()=>{
   await f.initialize();clock=await installPartTestClock(f.client(),f.schema);await clock.set(new Date('2026-11-16T18:00Z'),0);
   const db=f.client();await db.shift.update({where:{id:1},data:{startTime:new Date('1970-01-01T16:00Z'),endTime:new Date('1970-01-01T21:10Z')}});
@@ -39,27 +39,43 @@ suite('Adelanto de un día académico al domingo previo',()=>{
   await expect(run('supervisor',()=>journal.chooseWeekAdvance(f.principals.supervisor,{weekStart:'2026-11-23',weekday:3,expectedVersion:0}))).rejects.toMatchObject({status:403});
   await expect(choose(3,0)).rejects.toMatchObject({status:409});
   expect((await journal.materializeWeek(f.client(),f.schema)).created).toBe(18);
-  const info=await plan();expect(info.next).toMatchObject({from:'2026-11-23',sunday:'2026-11-22',canChoose:true,version:0});expect(info.next.cutoff).toBe('2026-11-22T02:10:00.000Z');expect(info.next.days).toHaveLength(6);
+  const info=await plan();expect(info.next).toMatchObject({from:'2026-11-23',sunday:'2026-11-22',canChoose:true,version:0});expect(info.next.cutoff).toBe('2026-11-22T20:00:00.000Z');expect(info.next.days).toHaveLength(6);
  });
- it('selecciona un miércoles, permite cancelarlo y rechaza versiones obsoletas',async()=>{
-  expect((await choose(3,0)).next).toMatchObject({weekday:3,version:1});
-  await expect(choose(4,0)).rejects.toMatchObject({status:409});
-  expect((await choose(null,1)).next.weekday).toBeNull();expect((await choose(3,2)).next.version).toBe(3);
+ it('rechaza versiones obsoletas y semanas equivocadas',async()=>{
+  await expect(choose(4,1)).rejects.toMatchObject({status:409});
   await expect(run('admin',()=>journal.chooseWeekAdvance(f.principals.admin,{weekStart:'2026-11-30',weekday:3,expectedVersion:0}))).rejects.toMatchObject({status:409});
  });
  it('rechaza un cruce de salón/docente con un horario del domingo sin cambiar la decisión',async()=>{
   await f.client().schedule.create({data:{weekday:'Domingo',classId:f.classId,courseId:1,hourSessionId:1}});
-  await expect(choose(4,3)).rejects.toThrow('cruza');expect((await plan()).next.weekday).toBe(3);
+  await expect(choose(4,0)).rejects.toThrow('cruza');expect((await plan()).next.weekday).toBeNull();
   await f.client().schedule.deleteMany({where:{weekday:'Domingo'}});
  });
- it('en el cierre exacto del sábado bloquea decisiones y genera la semana siguiente automáticamente',async()=>{
-  await clock.set(new Date('2026-11-22T02:10Z'),0);expect((await plan()).next.canChoose).toBe(false);
-  await expect(choose(4,3)).rejects.toMatchObject({status:409});await journal.ensureWeeklyGeneration(f.client(),f.schema);
+ it('el sábado y el domingo no genera antes del último plazo; cada jornada tiene su propio límite',async()=>{
+  const db=f.client();
+  await clock.set(new Date('2026-11-22T02:10Z'),0);
+  await journal.ensureWeeklyGeneration(db,f.schema);
+  expect((await plan()).next.canChoose).toBe(true);
+  await db.hourSession.create({data:{id:4,period:8,shiftId:1,startTime:new Date('1970-01-01T08:00Z'),endTime:new Date('1970-01-01T08:40Z')}});
+  await db.schedule.create({data:{weekday:'Viernes',classId:f.classId,courseId:1,hourSessionId:4}});
+  await clock.set(new Date('2026-11-22T12:00Z'),0);
+  await journal.ensureWeeklyGeneration(db,f.schema);
+  await journal.materializeWeek(db,f.schema);
+  const info=await plan();
+  expect(info.next.days.find(d=>d.weekday===5)).toMatchObject({cutoff:'2026-11-22T12:00:00.000Z',canChoose:false});
+  expect(info.next.days.find(d=>d.weekday===3)?.canChoose).toBe(true);
+  await expect(choose(5,0)).rejects.toThrow('una hora');
+  await db.schedule.deleteMany({where:{hourSessionId:4}});
+  await db.hourSession.delete({where:{id:4}});
+ });
+ it('el domingo antes del límite confirma y genera de inmediato, sin admitir cambios posteriores',async()=>{
+  await clock.set(new Date('2026-11-22T19:59:59Z'),0);
+  expect((await choose(3,0)).next).toMatchObject({weekday:3,version:1,generated:true,canChoose:false});
+  await expect(choose(4,1)).rejects.toMatchObject({status:409});
   const moved=await f.client().classSessionRecord.findMany({where:{academicDate:new Date('2026-11-25')},orderBy:{period:'asc'}});
   expect(moved).toHaveLength(3);expect(moved.every(r=>r.date.toISOString().slice(0,10)==='2026-11-22')).toBe(true);
   expect(moved[0].scheduledStart.toISOString()).toBe('2026-11-22T21:00:00.000Z');expect(moved[0].editOpensAt?.toISOString()).toBe('2026-11-22T20:55:00.000Z');expect(moved[0].editDeadline.toISOString()).toBe('2026-11-23T03:40:00.000Z');
   expect(await f.client().classSessionRecord.count({where:{date:new Date('2026-11-25')}})).toBe(0);
-  const notices=await f.pg.query('SELECT count(*)::int total FROM public.operation_notifications WHERE process_schema=$1 AND kind=$2',[f.schema,'part.week.advance']);expect(notices.rows[0].total).toBe(4);
+  const notices=await f.pg.query<{total:number}>('SELECT count(*)::int total FROM public.operation_notifications WHERE process_schema=$1 AND kind=$2',[f.schema,'part.week.advance']);expect(notices.rows[0].total).toBe(4);
  });
  it('no duplica partes; el monitor ve el domingo y edita solo durante su ejecución real',async()=>{
   const before=await f.client().classSessionRecord.findMany({orderBy:{id:'asc'}});await journal.ensureWeeklyGeneration(f.client(),f.schema);expect(await f.client().classSessionRecord.findMany({orderBy:{id:'asc'}})).toEqual(before);
@@ -83,11 +99,41 @@ suite('Adelanto de un día académico al domingo previo',()=>{
   try{expect((await candidates()).data.some(row=>row.id===user.id)).toBe(false);}finally{await db.schedule.deleteMany({where:{weekday:'Domingo',teacherId:person.id}});}
  });
  it('revierte toda la semana ante un fallo y no permite reescribir la fecha académica',async()=>{
-  await clock.set(new Date('2026-11-23T18:00Z'),0);await run('admin',()=>journal.chooseWeekAdvance(f.principals.admin,{weekStart:'2026-11-30',weekday:4,expectedVersion:0}));
-  await clock.set(new Date('2026-11-29T02:10Z'),0);
+  await clock.set(new Date('2026-11-23T18:00Z'),0);
   await f.pg.query(`CREATE FUNCTION "${f.schema}".fail_advance_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.academic_date IS NOT NULL THEN RAISE EXCEPTION 'FALLO_ADELANTO_TEST'; END IF; RETURN NEW; END $$`);
   await f.pg.query(`CREATE TRIGGER fail_advance_test BEFORE INSERT ON "${f.schema}".class_session_records FOR EACH ROW EXECUTE FUNCTION "${f.schema}".fail_advance_test()`);
-  try{await expect(journal.materializeWeek(f.client(),f.schema,undefined,'2026-11-30')).rejects.toThrow('FALLO_ADELANTO_TEST');expect(await f.client().classSessionRecord.count({where:{date:{gte:new Date('2026-11-29')}}})).toBe(0);}finally{await f.pg.query(`DROP TRIGGER fail_advance_test ON "${f.schema}".class_session_records`);await f.pg.query(`DROP FUNCTION "${f.schema}".fail_advance_test()`);}
+  try{
+    await expect(run('admin',()=>journal.chooseWeekAdvance(f.principals.admin,{weekStart:'2026-11-30',weekday:4,expectedVersion:0}))).rejects.toThrow('FALLO_ADELANTO_TEST');
+    expect((await plan()).next).toMatchObject({generated:false,weekday:null,version:0});
+    expect(await f.client().classSessionRecord.count({where:{date:{gte:new Date('2026-11-29')}}})).toBe(0);
+  }finally{await f.pg.query(`DROP TRIGGER fail_advance_test ON "${f.schema}".class_session_records`);await f.pg.query(`DROP FUNCTION "${f.schema}".fail_advance_test()`);}
   const moved=await f.client().classSessionRecord.findFirstOrThrow({where:{academicDate:{not:null}}});await expect(f.client().classSessionRecord.update({where:{id:moved.id},data:{academicDate:new Date('2026-11-26')}})).rejects.toThrow();
+ });
+ it('sin adelanto genera la semana normal al llegar al último límite del domingo',async()=>{
+  await clock.set(new Date('2026-11-29T20:00Z'),0);
+  await expect(run('admin',()=>journal.chooseWeekAdvance(f.principals.admin,{weekStart:'2026-11-30',weekday:4,expectedVersion:0}))).rejects.toMatchObject({status:409});
+  await journal.ensureWeeklyGeneration(f.client(),f.schema);
+  expect((await plan()).current).toMatchObject({from:'2026-11-30',generated:true,advancedWeekday:null});
+  expect(await f.client().classSessionRecord.count({where:{date:{gte:new Date('2026-11-30')}}})).toBe(18);
+ });
+ it('procesa adelantos pendientes anteriores al cambio sin esperar al último plazo',async()=>{
+  const db=f.client();
+  await clock.set(new Date('2026-12-06T13:00Z'),0);
+  await db.$executeRaw`INSERT INTO session_week_plans(week_start,advanced_weekday,updated_by) VALUES('2026-12-07',5,'{}')`;
+  await journal.ensureWeeklyGeneration(db,f.schema);
+  expect((await plan()).next).toMatchObject({generated:true,weekday:5,canChoose:false});
+  expect(await db.classSessionRecord.count({where:{date:new Date('2026-12-06'),academicDate:new Date('2026-12-11')}})).toBe(3);
+ });
+ it('el domingo conserva los partes si hay cruces y agrega nuevos bloques tras corregirlos',async()=>{
+  const db=f.client();
+  const sunday='2026-12-06';
+  await db.hourSession.create({data:{id:5,period:3,shiftId:1,startTime:new Date('1970-01-01T17:30Z'),endTime:new Date('1970-01-01T18:10Z')}});
+  await db.schedule.create({data:{weekday:'Viernes',classId:f.classId,courseId:1,hourSessionId:5}});
+  await db.schedule.create({data:{weekday:'Domingo',classId:f.classId,courseId:1,hourSessionId:1}});
+  expect((await journal.materialize(db,f.schema,sunday)).created).toBe(0);
+  await db.schedule.deleteMany({where:{weekday:'Domingo'}});
+  journal.forgetMaterialized(f.schema);
+  expect((await journal.materialize(db,f.schema,sunday)).created).toBe(1);
+  expect(await db.classSessionRecord.count({where:{date:new Date(sunday),academicDate:new Date('2026-12-11')}})).toBe(4);
  });
 });

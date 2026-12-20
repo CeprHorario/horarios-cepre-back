@@ -1,4 +1,4 @@
-import { plusDays, operationalMonday, weekCutoff, findWeekPlan, executionDateFor, assertAdvanceNoConflicts, weekDays } from './session-week';
+import { plusDays, operationalMonday, advanceWindow, findWeekPlan, executionDateFor, assertAdvanceNoConflicts } from './session-week';
 import { signalNotificationRecipients } from '../operations/notification-signal';
 import { applyApprovedReplacements } from '../operations/apply-approved-replacements';
 import { assertPartTeacherAvailable } from '../operations/teacher-availability';
@@ -8,6 +8,7 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  Logger,
 } from '@nestjs/common';
 import { Prisma, PrismaClient } from '../../generated/prisma/client';
 import { Role } from '@modules/auth/decorators/authorization.decorator';
@@ -220,13 +221,24 @@ export class SessionJournalService {
     for (const key of this.materialized.keys()) if (key.startsWith(`${schema}:`)) this.materialized.delete(key);
   }
 
+  private async planningMonday(tx: SessionTx, now: Date) {
+    const today = limaDate(now), monday = operationalMonday(today);
+    // Keep Sunday's target open until the last eligible day's deadline.
+    if (today === plusDays(monday,-1) && (await advanceWindow(tx,monday,now)).days.some(day=>day.canChoose)) {
+      return plusDays(monday,-7);
+    }
+    return monday;
+  }
+
   private async planningInTx(tx: SessionTx) {
-    const now=await this.records.now(tx), current=operationalMonday(limaDate(now)), next=plusDays(current,7);
-    const [present,future,config,cutoff]=await Promise.all([findWeekPlan(tx,current),findWeekPlan(tx,next),tx.sessionOperationalConfig.findUniqueOrThrow({where:{id:1}}),weekCutoff(tx,next)]);
-    const scheduled=await tx.$queryRaw<{weekday:string}[]>`SELECT DISTINCT weekday::text FROM schedules WHERE weekday<>'SUNDAY'`;
-    const codes=['','MONDAY','TUESDAY','WEDNESDAY','THURSDAY','FRIDAY','SATURDAY'];
-    const days=[1,2,3,4,5,6].filter(d=>scheduled.some(s=>s.weekday===codes[d])&&(!config.startsOn||plusDays(next,d-1)>=config.startsOn.toISOString().slice(0,10))&&(!config.endsOn||plusDays(next,d-1)<=config.endsOn.toISOString().slice(0,10))).map(d=>({weekday:d,label:weekDays[d],academicDate:plusDays(next,d-1)}));
-    return {current:{from:current,to:plusDays(current,5),generated:Boolean(present?.generated_at),advancedWeekday:present?.advanced_weekday??null,sunday:plusDays(current,-1)},next:{from:next,to:plusDays(next,5),sunday:plusDays(next,-1),cutoff:cutoff.toISOString(),weekday:future?.advanced_weekday??null,version:future?.version??0,generated:Boolean(future?.generated_at),canChoose:Boolean(present?.generated_at)&&!future?.generated_at&&config.enabled&&now<cutoff&&days.length>0,days},serverNow:now.toISOString()};
+    const now=await this.records.now(tx), current=await this.planningMonday(tx,now), next=plusDays(current,7);
+    const [present,future,window]=await Promise.all([findWeekPlan(tx,current),findWeekPlan(tx,next),advanceWindow(tx,next,now)]);
+    const days=window.days.map(day=>({...day,canChoose:day.canChoose && !!present?.generated_at && !future?.generated_at}));
+    return {
+      current:{from:current,to:plusDays(current,5),generated:Boolean(present?.generated_at),advancedWeekday:present?.advanced_weekday??null,sunday:plusDays(current,-1)},
+      next:{from:next,to:plusDays(next,5),sunday:window.sunday,cutoff:window.cutoff,weekday:future?.advanced_weekday??null,version:future?.version??0,generated:Boolean(future?.generated_at),canChoose:days.some(day=>day.canChoose),days},
+      serverNow:now.toISOString(),
+    };
   }
 
   async weeklyPlanning(principal: SessionPrincipal) {
@@ -234,15 +246,17 @@ export class SessionJournalService {
     return this.records.transaction(client,schema,tx=>this.planningInTx(tx));
   }
 
-  async chooseWeekAdvance(principal: SessionPrincipal, dto: {weekStart:string;weekday:number|null;expectedVersion:number}) {
+  async chooseWeekAdvance(principal: SessionPrincipal, dto: {weekStart:string;weekday:number;expectedVersion:number}) {
     const {client,schema,actor}=await this.records.context(principal);this.records.admin(actor);
     return this.records.transaction(client,schema,async tx=>{
       await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${schema+':week-plans'},0))::text`;
       const info=await this.planningInTx(tx);
       if(dto.weekStart!==info.next.from)throw new ConflictException('La semana cambió. Actualiza la planificación.');
-      if(!info.next.canChoose)throw new ConflictException('El adelanto solo puede decidirse después de generar esta semana y antes del cierre del último turno del sábado');
+      if(!info.next.canChoose)throw new ConflictException('Genera primero la semana actual. No se pueden modificar semanas generadas o fuera de plazo.');
       if(dto.expectedVersion!==info.next.version)throw new ConflictException('Otra persona modificó esta planificación');
-      if(dto.weekday!==null&&!info.next.days.some(d=>d.weekday===dto.weekday))throw new BadRequestException('Selecciona un día programado de la próxima semana');
+      const selected=info.next.days.find(day=>day.weekday===dto.weekday);
+      if(!selected)throw new BadRequestException('Selecciona un día programado de la próxima semana');
+      if(!selected.canChoose)throw new ConflictException('El plazo terminó una hora antes del primer bloque de esa jornada.');
       const [existing]=await tx.$queryRaw<{id:number}[]>`SELECT id FROM class_session_records WHERE COALESCE(academic_date,date) BETWEEN ${new Date(info.next.from)}::date AND ${new Date(info.next.to)}::date LIMIT 1`;
       if(existing)throw new ConflictException('La próxima semana ya tiene partes. No se pueden trasladar registros existentes.');
       const old=await findWeekPlan(tx,info.next.from);
@@ -251,18 +265,32 @@ export class SessionJournalService {
         const [request]=await tx.$queryRaw<{id:string}[]>`SELECT id FROM replacement_requests WHERE status IN ('PENDING','ADMIN_PENDING','CHANGES','APPROVED') AND (date=ANY(${affected}::date[]) OR date=${new Date(info.next.sunday)}::date) LIMIT 1`;
         if(request)throw new ConflictException('Hay solicitudes de reemplazo pendientes o aprobadas en las fechas afectadas. Resuélvelas antes de cambiar la jornada.');
       }
-      if(dto.weekday!==null)await assertAdvanceNoConflicts(tx,plusDays(info.next.from,dto.weekday-1),info.next.sunday);
       const [saved]=await tx.$queryRaw<{version:number}[]>`INSERT INTO session_week_plans(week_start,advanced_weekday,updated_by) VALUES(${new Date(info.next.from)}::date,${dto.weekday}::smallint,${JSON.stringify(actor)}::jsonb) ON CONFLICT(week_start) DO UPDATE SET advanced_weekday=EXCLUDED.advanced_weekday,version=session_week_plans.version+1,updated_by=EXCLUDED.updated_by,updated_at=clock_timestamp() RETURNING version`;
       await tx.$executeRaw`INSERT INTO session_week_plan_events(week_start,actor,before_value,after_value) VALUES(${new Date(info.next.from)}::date,${JSON.stringify(actor)}::jsonb,${old?JSON.stringify(old):null}::jsonb,${JSON.stringify({weekday:dto.weekday,version:saved.version})}::jsonb)`;
+      const result=await this.materializeWeekInTx(tx,schema,actor,info.next.from,new Date(info.serverNow));
+      if(!result.days.some(day=>day.date===selected.academicDate && day.created>0))throw new ConflictException('No se pudieron generar los partes del día elegido. Actualiza la planificación.');
       return this.planningInTx(tx);
-    },30000);
+    },60000).finally(()=>this.forgetMaterialized(schema));
   }
 
-  async materializeWeek(client: PrismaClient, schema: string, actor = systemActor(schema), requestedMonday?:string) {
+  async materializeWeek(client: PrismaClient, schema: string, actor = systemActor(schema)) {
     return this.records.transaction(client,schema,async tx=>{
       await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${schema+':week-plans'},0))::text`;
-      const now=await this.records.now(tx),today=limaDate(now),current=operationalMonday(today),from=requestedMonday??current,to=plusDays(from,5);
-      if(from!==current&&(from!==plusDays(current,7)||now<await weekCutoff(tx,from)))throw new BadRequestException('La próxima semana se genera al cerrar el último turno del sábado');
+      const now=await this.records.now(tx);
+      const from=await this.planningMonday(tx,now);
+      const result=await this.materializeWeekInTx(tx,schema,actor,from,now);
+      // Plans confirmed before immediate generation was introduced may still be pending.
+      const next=plusDays(from,7);
+      const pending=await findWeekPlan(tx,next);
+      if(pending?.advanced_weekday && !pending.generated_at) {
+        await this.materializeWeekInTx(tx,schema,actor,next,now);
+      }
+      return result;
+    },60000).finally(()=>this.forgetMaterialized(schema));
+  }
+
+  private async materializeWeekInTx(tx:SessionTx,schema:string,actor:SessionActor,from:string,now:Date) {
+      const today=limaDate(now),to=plusDays(from,5);
       const plan=await findWeekPlan(tx,from),config=await tx.sessionOperationalConfig.findUniqueOrThrow({where:{id:1}});
       const days:{date:string;executionDate:string;created:number}[]=[];
       if(plan?.generated_at)return {from,to,created:0,alreadyGenerated:true,days};
@@ -277,15 +305,10 @@ export class SessionJournalService {
       await tx.$executeRaw`INSERT INTO session_week_plan_events(week_start,actor,after_value) VALUES(${new Date(from)}::date,${JSON.stringify(actor)}::jsonb,${JSON.stringify({action:'GENERATED',days})}::jsonb)`;
       if(plan?.advanced_weekday&&plusDays(from,-1)>=today)await this.notifyWeekAdvance(tx,schema,from,plan.advanced_weekday);
       return {from,to,created:days.reduce((n,d)=>n+d.created,0),alreadyGenerated:false,days};
-    },60000).finally(()=>this.forgetMaterialized(schema));
   }
 
   async ensureWeeklyGeneration(client:PrismaClient,schema:string) {
     await this.materializeWeek(client,schema);
-    const now=await this.records.transaction(client,schema,tx=>this.records.now(tx));
-    const next=plusDays(operationalMonday(limaDate(now)),7);
-    const cutoff=await this.records.transaction(client,schema,tx=>weekCutoff(tx,next));
-    if(now>=cutoff)await this.materializeWeek(client,schema,systemActor(schema),next);
   }
 
   private async notifyWeekAdvance(tx:SessionTx,schema:string,monday:string,weekday:number) {
@@ -299,6 +322,24 @@ export class SessionJournalService {
 
   private async materializeDate(client: PrismaClient, schema: string, date: string, actor: SessionActor) {
     return this.records.transaction(client,schema,async tx=>{
+      if(new Date(date).getUTCDay()===0){
+        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${schema+':week-plans'},0))::text`;
+        const plan=await findWeekPlan(tx,plusDays(date,1));
+        if(plan?.advanced_weekday && plan.generated_at){
+          const academic=plusDays(date,plan.advanced_weekday);
+          // A schedule change must not silently replace a Sunday block or hide existing parts.
+          try {
+            await assertAdvanceNoConflicts(tx,academic,date);
+          } catch (error) {
+            if (!(error instanceof BadRequestException)) throw error;
+            Logger.warn(`No se agregaron bloques del domingo ${date} en ${schema}: ${error.message}`,SessionJournalService.name);
+            return {created:0};
+          }
+          const advanced=await this.materializeDateInTx(tx,academic,actor,date);
+          const regular=await this.materializeDateInTx(tx,date,actor);
+          return {created:advanced.created+regular.created};
+        }
+      }
       const executionDate=await executionDateFor(tx,date);
       if(executionDate<limaDate(await this.records.now(tx))) return {created:0};
       return this.materializeDateInTx(tx,date,actor,executionDate);

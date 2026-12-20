@@ -1,5 +1,5 @@
 import { BadRequestException, PayloadTooLargeException } from '@nestjs/common';
-import sharp from 'sharp';
+import sharp, { type Metadata } from 'sharp';
 import type {} from 'multer';
 
 export const MAX_SESSION_FILE_SIZE = 10 * 1024 * 1024;
@@ -91,7 +91,7 @@ export async function normalizeSessionImage(
     throw new BadRequestException('Tamaño de archivo inválido');
   const header = rejectedByHeader(file.buffer);
   if (header) throw new BadRequestException(header);
-  let meta: sharp.Metadata;
+  let meta: Metadata;
   try {
     meta = await sharp(file.buffer, DECODE).metadata();
   } catch {
