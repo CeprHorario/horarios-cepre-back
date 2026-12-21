@@ -31,6 +31,19 @@ const weekdays = [
  */
 export const availabilityRegisteredSql = Prisma.sql`EXISTS(SELECT 1 FROM teacher_availabilities known WHERE known.teacher_id=person.id)`;
 
+/** Grado de certeza del candidato, en orden de prioridad al listar. */
+export type CandidateAvailability = 'COVERS' | 'UNREGISTERED' | 'OUTSIDE';
+
+/**
+ * Jornada adelantada: nadie registra disponibilidad para dictar el domingo, así que solo ordena
+ * a los candidatos; lo que se exige es que no tengan cruces.
+ */
+function advancedSql(date: string, academicDate?: string | null) {
+  if (academicDate) return Prisma.sql`${academicDate !== date}::boolean`;
+  if (new Date(date).getUTCDay() !== 0) return Prisma.sql`false`;
+  return Prisma.sql`(${availabilityWeekday(date)})::text<>'SUNDAY'`;
+}
+
 /**
  * Cada condición de disponibilidad como expresión booleana con nombre. La validación las
  * combina y el diagnóstico las evalúa por separado, así ambos usan exactamente la misma lógica.
@@ -51,14 +64,17 @@ export function teacherAvailabilityConditions(
       WHERE s.teacher_id=person.id AND s.weekday::text IN (${weekday},${day})
       AND (EXTRACT(HOUR FROM h.start_time)*60+EXTRACT(MINUTE FROM h.start_time))<(b->>'endMinute')::int
       AND (EXTRACT(HOUR FROM h.end_time)*60+EXTRACT(MINUTE FROM h.end_time))>(b->>'startMinute')::int`;
+  const covers = Prisma.sql`NOT EXISTS(SELECT 1 FROM jsonb_array_elements(${json}::jsonb) b WHERE NOT COALESCE((
+      SELECT range_agg(int4range(a.start_minute,a.end_minute,'[)')) @> int4range((b->>'startMinute')::int,(b->>'endMinute')::int,'[)')
+      FROM teacher_availabilities a WHERE a.teacher_id=person.id AND a.weekday::text=${day}),false))`;
   return {
+    /** COVERS antes que UNREGISTERED y OUTSIDE (este último solo pasa en jornada adelantada). */
+    availability: Prisma.sql`CASE WHEN ${covers} THEN 'COVERS' WHEN NOT ${availabilityRegisteredSql} THEN 'UNREGISTERED' ELSE 'OUTSIDE' END`,
     sameCourse: Prisma.sql`COALESCE(person.course_id=${courseId},false)`,
     busySchedule: Prisma.sql`EXISTS(SELECT 1 ${scheduleConflict})`,
     /** Salones del cruce, para explicar el rechazo. */
     conflictClasses: Prisma.sql`(SELECT string_agg(DISTINCT cl.name,', ') ${scheduleConflict})`,
-    covered: Prisma.sql`(NOT ${availabilityRegisteredSql} OR NOT EXISTS(SELECT 1 FROM jsonb_array_elements(${json}::jsonb) b WHERE NOT COALESCE((
-      SELECT range_agg(int4range(a.start_minute,a.end_minute,'[)')) @> int4range((b->>'startMinute')::int,(b->>'endMinute')::int,'[)')
-      FROM teacher_availabilities a WHERE a.teacher_id=person.id AND a.weekday::text=${day}),false)))`,
+    covered: Prisma.sql`(${advancedSql(date, academicDate)} OR NOT ${availabilityRegisteredSql} OR ${covers})`,
     /** Rangos registrados ese día ("16:00–18:10, 19:00–20:25"). */
     ranges: Prisma.sql`(SELECT string_agg(lpad((a.start_minute/60)::text,2,'0')||':'||lpad((a.start_minute%60)::text,2,'0')||'–'||lpad((a.end_minute/60)::text,2,'0')||':'||lpad((a.end_minute%60)::text,2,'0'),', ' ORDER BY a.start_minute)
       FROM teacher_availabilities a WHERE a.teacher_id=person.id AND a.weekday::text=${day})`,

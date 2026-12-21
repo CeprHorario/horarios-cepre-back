@@ -1195,7 +1195,7 @@ suite('Partes integrados (JWT + guards + PostgreSQL)', () => {
     expect(response.data.map((p) => p.id).sort()).toEqual([teacherIds[1]]);
     for (const person of response.data)
       expect(Object.keys(person).sort()).toEqual([
-        'availabilityRegistered',
+        'availability',
         'email',
         'id',
         'name',
@@ -1213,7 +1213,7 @@ suite('Partes integrados (JWT + guards + PostgreSQL)', () => {
           id: teacherIds[1],
           name: 'Ana Catalogo Prueba',
           email: 'replacement1@test.invalid',
-          availabilityRegistered: true,
+          availability: 'COVERS',
         },
       ],
       total: 1,

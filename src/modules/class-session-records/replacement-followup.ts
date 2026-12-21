@@ -106,11 +106,17 @@ export async function hasOpenRequest(
   return Boolean(row?.found);
 }
 
-/** Una incidencia por titular, salón y jornada, aunque la emergencia se registre bloque a bloque. */
-export function absenceId(schema: string, record: ClassSessionRecord) {
+type AbsenceKind = 'EMERGENCY_ABSENCE' | 'NO_TEACHER';
+/** Una incidencia por docente, salón y jornada, aunque se registre bloque a bloque. */
+export function absenceId(
+  schema: string,
+  record: ClassSessionRecord,
+  kind: AbsenceKind = 'EMERGENCY_ABSENCE',
+  teacherId = record.titularTeacherId,
+) {
   const h = createHash('sha256')
     .update(
-      `EMERGENCY_ABSENCE|${schema}|${record.date.toISOString().slice(0, 10)}|${record.classId}|${record.titularTeacherId}`,
+      `${kind}|${schema}|${record.date.toISOString().slice(0, 10)}|${record.classId}|${teacherId}`,
     )
     .digest('hex');
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
@@ -122,9 +128,10 @@ async function absenceEvent(
   id: string,
   action: string,
   reason: string,
+  source = 'EMERGENCY_REPLACEMENT',
 ) {
   await tx.$executeRaw`INSERT INTO public.person_incidence_events(incidence_id,action,actor,reason)
-    SELECT id,${action},${JSON.stringify({ ...actor, source: 'EMERGENCY_REPLACEMENT' })}::jsonb,${reason} FROM public.person_incidences WHERE id=${id}::uuid`;
+    SELECT id,${action},${JSON.stringify({ ...actor, source })}::jsonb,${reason} FROM public.person_incidences WHERE id=${id}::uuid`;
 }
 
 /**
@@ -182,6 +189,121 @@ export async function noteRevokedAbsence(
     'EMERGENCY_REVOKED',
     `Se revocó el reemplazo de emergencia de ${describeBlocks([record])}. ${reason.trim()}`,
   );
+}
+
+export type NoTeacherResult = 'CREATED' | 'UPDATED' | 'NO_DNI' | 'NO_TITULAR';
+export function noTeacherNote(result: NoTeacherResult) {
+  return {
+    CREATED: 'Se abrió una incidencia grave a su nombre para tu revisión.',
+    UPDATED: 'Se agregó a la incidencia grave ya abierta en esta jornada.',
+    NO_DNI:
+      'No se abrió la incidencia porque su perfil no tiene un DNI válido.',
+    NO_TITULAR: 'El bloque no tiene docente asignado: no se abrió incidencia.',
+  }[result];
+}
+
+/**
+ * SD: nadie dictó el bloque. Responde quien debía dictarlo: el reemplazante con cobertura activa
+ * o, si no hay, el titular. Una solicitud en trámite no la evita, pero queda anotada.
+ */
+export async function openNoTeacher(
+  tx: SessionTx,
+  actor: SessionActor,
+  record: ClassSessionRecord,
+  reason: string | undefined,
+  now: Date,
+): Promise<{ result: NoTeacherResult; id: string; name: string | null }> {
+  const coverage = await tx.sessionCoverage.findFirst({
+    where: {
+      recordId: record.id,
+      kind: 'TEACHER',
+      status: { in: ['PENDING', 'AUTHORIZED'] },
+    },
+  });
+  const teacherId = coverage?.teacherId ?? record.titularTeacherId,
+    id = absenceId(actor.schema, record, 'NO_TEACHER', teacherId);
+  if (!teacherId) return { result: 'NO_TITULAR', id, name: null };
+  const teacher = await tx.teacher.findUniqueOrThrow({
+      where: { id: teacherId },
+      include: { user: { include: { userProfile: true } } },
+    }),
+    profile = teacher.user.userProfile,
+    name =
+      [profile?.firstName, profile?.lastName].filter(Boolean).join(' ') ||
+      teacher.user.email;
+  if (!profile?.dni || !/^\d{8}$/.test(profile.dni))
+    return { result: 'NO_DNI', id, name };
+  const requested = !coverage && (await hasOpenRequest(tx, [record])),
+    description = `La clase no se dictó. ${describeBlocks([record])}. ${
+      coverage
+        ? 'Debía cubrirla como reemplazante y no se presentó.'
+        : requested
+          ? 'Tiene una solicitud de reemplazo en trámite para este bloque.'
+          : 'No registró aviso en el sistema.'
+    }${reason?.trim() ? ` Motivo registrado: ${reason.trim()}` : ''}`,
+    title = coverage
+      ? 'Incidencia grave: el reemplazante no se presentó'
+      : 'Incidencia grave: sin docente, clase no dictada',
+    occurred = record.scheduledStart < now ? record.scheduledStart : now,
+    author = JSON.stringify({ ...actor, source: 'NO_TEACHER' });
+  const created =
+    await tx.$executeRaw`INSERT INTO public.person_incidences(id,subject_dni,subject_role,subject_account_id,subject_name,process_schema,record_id,class_id,title,description,occurred_at,actor,actor_id,actor_origin)
+    VALUES(${id}::uuid,${profile.dni},'profesor',${teacher.userId}::uuid,${name},${actor.schema},${record.id},${record.classId}::uuid,${title},${description},${occurred},${author}::jsonb,${actor.id}::uuid,${actor.origin}) ON CONFLICT(id) DO NOTHING`;
+  await absenceEvent(
+    tx,
+    actor,
+    id,
+    created ? 'CREATED' : 'NO_TEACHER_ADDED',
+    description,
+    'NO_TEACHER',
+  );
+  return { result: created ? 'CREATED' : 'UPDATED', id, name };
+}
+
+/** Corregir un SD no borra la incidencia: deja constancia para que administración la resuelva. */
+export async function noteCorrectedNoTeacher(
+  tx: SessionTx,
+  actor: SessionActor,
+  record: ClassSessionRecord,
+) {
+  const coverages = await tx.sessionCoverage.findMany({
+    where: { recordId: record.id, kind: 'TEACHER' },
+    select: { teacherId: true },
+  });
+  for (const teacherId of new Set([
+    record.titularTeacherId,
+    ...coverages.map((c) => c.teacherId),
+  ]))
+    if (teacherId)
+      await absenceEvent(
+        tx,
+        actor,
+        absenceId(actor.schema, record, 'NO_TEACHER', teacherId),
+        'NO_TEACHER_CORRECTED',
+        `El parte ya no figura sin docente (ahora ${record.classState ?? 'sin registrar'}): ${describeBlocks([record])}.`,
+        'NO_TEACHER',
+      );
+}
+
+/** Administración y el supervisor del parte, sin avisar a quien hizo el registro. */
+export async function followupRecipients(
+  tx: SessionTx,
+  actor: SessionActor,
+  admins: NoticeRecipient[],
+  supervisorId: string | null,
+) {
+  const supervisor = supervisorId
+    ? await tx.supervisor.findUnique({
+        where: { id: supervisorId },
+        include: { users: true },
+      })
+    : null;
+  return [
+    ...admins,
+    ...(supervisor?.users.isActive
+      ? [{ id: supervisor.userId, origin: actor.schema }]
+      : []),
+  ].filter((r) => r.id !== actor.id || r.origin !== actor.origin);
 }
 
 export async function sendNotice(

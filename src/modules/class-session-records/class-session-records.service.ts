@@ -1,5 +1,4 @@
 import { availabilityWeekday } from './session-week';
-import { closeCoverageProposals, hasOpenRequest, lima, limaDate, notifyDocumentPending, notifyReplacementTeacher } from './replacement-followup';
 import { enforceBlockTimes, timingResult } from './session-timing';
 import { signalNotificationRecipients } from '../operations/notification-signal';
 import {
@@ -33,10 +32,24 @@ import {
   UpdateSessionDto,
 } from './session.dto';
 import { syncPartObservations } from './part-observations';
+import {
+  closeCoverageProposals,
+  hasOpenRequest,
+  lima,
+  limaDate,
+  notifyDocumentPending,
+  notifyReplacementTeacher,
+  describeBlocks,
+  followupRecipients,
+  noTeacherNote,
+  noteCorrectedNoTeacher,
+  openNoTeacher,
+  sendNotice,
+} from './replacement-followup';
 import { workspaceColumns, WorkspaceRow } from './session-workspace';
 import { observationMetadata } from './observation-metadata';
 import { createHash } from 'node:crypto';
-import { assertPartTeacherAvailable, availabilityRegisteredSql, teacherAvailabilitySql } from '../operations/teacher-availability';
+import { assertPartTeacherAvailable, type CandidateAvailability, availabilityRegisteredSql, teacherAvailabilityConditions, teacherAvailabilitySql } from '../operations/teacher-availability';
 
 @Injectable()
 export class ClassSessionRecordsService {
@@ -239,6 +252,38 @@ export class ClassSessionRecordsService {
     return event;
   }
 
+  /** SD: la clase no se dictó. Abre la incidencia grave y avisa una vez por docente, salón y jornada. */
+  private async registerNoTeacher(
+    tx: SessionTx,
+    actor: SessionActor,
+    record: ClassSessionRecord,
+    reason: string | undefined,
+  ) {
+    const { result, id, name } = await openNoTeacher(
+      tx,
+      actor,
+      record,
+      reason,
+      await this.now(tx),
+    );
+    await sendNotice(
+      tx,
+      actor.schema,
+      await followupRecipients(
+        tx,
+        actor,
+        await this.activeAdmins(),
+        record.supervisorId,
+      ),
+      {
+        kind: 'part.no-teacher.registered',
+        title: 'Incidencia grave: bloque sin docente',
+        message: `${describeBlocks([record])}. ${name ? `No se presentó ${name}. ` : ''}${noTeacherNote(result)}`,
+        dedupe: `part-no-teacher:${id}`,
+      },
+    );
+  }
+
   async mutate(
     principal: SessionPrincipal,
     id: number,
@@ -304,6 +349,10 @@ export class ClassSessionRecordsService {
       await this.audit(tx, actor, id, action, record, updated, reason);
       if (data.structuredObservations !== undefined && JSON.stringify(record.structuredObservations) !== JSON.stringify(updated.structuredObservations))
         await this.notifyRecord(tx, actor, updated, 'observations.changed', `observations:${updated.version}`, 'Observaciones de clase actualizadas', true);
+      if (record.classState !== updated.classState) {
+        if (updated.classState === 'SD') await this.registerNoTeacher(tx, actor, updated, reason);
+        else if (record.classState === 'SD') await noteCorrectedNoTeacher(tx, actor, updated);
+      }
       if (record.classState !== updated.classState && updated.classState === 'T')
         await this.notifyRecord(tx, actor, updated, 'lateness.declared', `lateness:${updated.version}`, 'Tardanza declarada; no implica sanción', false);
       if (['actualStart','actualEnd','initialFileId','finalFileId','teachingStatus','deletedAt'].some(key => JSON.stringify(record[key as keyof ClassSessionRecord]) !== JSON.stringify(updated[key as keyof ClassSessionRecord])))
@@ -824,10 +873,19 @@ export class ClassSessionRecordsService {
             id: string;
             name: string;
             email: string;
-            availabilityRegistered: boolean;
+            availability: CandidateAvailability;
           }[]
-        >`SELECT person.id,${name} AS name,u.email,${availabilityRegisteredSql} AS "availabilityRegistered" ${from}
-          ORDER BY "availabilityRegistered" DESC,p.last_name,p.first_name,person.id
+        >`SELECT c.id,c.name,c.email,c.availability FROM (
+            SELECT person.id,${name} AS name,u.email,p.last_name,p.first_name,${
+              teacherAvailabilityConditions(
+                date,
+                blocks,
+                record.courseId,
+                [],
+                academic,
+              ).availability
+            } AS availability ${from}) c
+          ORDER BY array_position(ARRAY['COVERS','UNREGISTERED','OUTSIDE'],c.availability),c.last_name,c.first_name,c.id
           LIMIT ${query.limit} OFFSET ${(query.page - 1) * query.limit}`;
         const [{ total }] = await tx.$queryRaw<
           { total: number }[]

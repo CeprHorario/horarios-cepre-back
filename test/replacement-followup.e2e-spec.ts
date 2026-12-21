@@ -527,23 +527,23 @@ suite(
           data: {
             name: string;
             email: string;
-            availabilityRegistered: boolean;
+            availability: string;
           }[];
           total: number;
         };
       const names = (r: Awaited<ReturnType<typeof list>>) =>
-        r.data.map((p) => [p.name, p.availabilityRegistered]);
+        r.data.map((p) => [p.name, p.availability]);
       expect(names(await list())).toEqual([
-        ['Candidato Libre', true],
-        ['Candidato Parcial', true],
-        ['Candidato Sinregistro', false],
+        ['Candidato Libre', 'COVERS'],
+        ['Candidato Parcial', 'COVERS'],
+        ['Candidato Sinregistro', 'UNREGISTERED'],
       ]);
       // Emergencia en varios bloques: libre en todos, no solo en el primero.
       expect(
         names(await list({ recordIds: `${first.id},${second.id}` })),
       ).toEqual([
-        ['Candidato Libre', true],
-        ['Candidato Sinregistro', false],
+        ['Candidato Libre', 'COVERS'],
+        ['Candidato Sinregistro', 'UNREGISTERED'],
       ]);
       expect((await list({ search: 'candidato libre' })).total).toBe(1);
       await expect(
@@ -568,6 +568,79 @@ suite(
       expect(
         (await proposeWith('cand-sinregistro@test.invalid')).classState,
       ).toBe('RN');
+    });
+
+    it('SD abre una incidencia grave al titular, una por jornada, y corregirlo deja constancia', async () => {
+      const classId = await room(),
+        first = await part(classId),
+        second = await part(classId);
+      // Una solicitud en trámite no la evita, pero queda anotada.
+      await request(first);
+      const mark = (r: { id: number; version: number }, classState: string) =>
+        as('monitor', (p) =>
+          records.update(p, r.id, { expectedVersion: r.version, classState }),
+        );
+      const absent = await mark(first, 'SD');
+      let rows = await incidences(classId);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        title: 'Incidencia grave: sin docente, clase no dictada',
+        status: 'OPEN',
+        actions: ['CREATED'],
+      });
+      expect(rows[0].description).toContain(
+        'solicitud de reemplazo en trámite',
+      );
+      const graves = async () =>
+        (await notices(f.principals.admin.userId)).filter(
+          (n) => n.kind === 'part.no-teacher.registered',
+        );
+      expect(await graves()).toHaveLength(1);
+      expect((await graves())[0].message).toContain(
+        'No se presentó Docente Titular',
+      );
+
+      await mark(second, 'SD');
+      expect(await graves()).toHaveLength(1);
+      await mark(absent, 'T');
+      rows = await incidences(classId);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        status: 'OPEN',
+        actions: ['CREATED', 'NO_TEACHER_ADDED', 'NO_TEACHER_CORRECTED'],
+      });
+    });
+
+    it('SD con reemplazante asignado responde el reemplazante, no el titular', async () => {
+      const classId = await room(),
+        record = await part(classId),
+        covered = await propose(record);
+      await as('monitor', (p) =>
+        records.update(p, record.id, {
+          expectedVersion: covered.version,
+          classState: 'SD',
+        }),
+      );
+      expect(await incidences(classId)).toHaveLength(0);
+      expect(
+        (await incidences(classId, REPLACEMENT_DNI)).map((i) => i.title),
+      ).toEqual(['Incidencia grave: el reemplazante no se presentó']);
+    });
+
+    it('un RE sobre un bloque marcado SD corrige la incidencia grave', async () => {
+      const classId = await room(),
+        record = await part(classId),
+        absent = await as('monitor', (p) =>
+          records.update(p, record.id, {
+            expectedVersion: record.version,
+            classState: 'SD',
+          }),
+        );
+      await emergency([absent]);
+      expect(
+        (await incidences(classId)).find((i) => i.title.includes('grave'))!
+          .actions,
+      ).toEqual(['CREATED', 'NO_TEACHER_CORRECTED']);
     });
 
     it('las observaciones del titular y del reemplazante van al historial de cada uno', async () => {

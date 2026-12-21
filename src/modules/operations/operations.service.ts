@@ -7,7 +7,7 @@ import { availabilityWeekday, findWeekPlan, operationalMonday, weekDays } from '
 import { getCoordinatorCourseId } from '../auth/utils/coordinator-role';
 import { signalNotificationRecipients } from './notification-signal';
 import { applyApprovedReplacements } from './apply-approved-replacements';
-import { assertPartTeacherAvailable, availabilityRegisteredSql, teacherAvailabilitySql } from './teacher-availability';
+import { assertPartTeacherAvailable, availabilityRegisteredSql, teacherAvailabilityConditions, teacherAvailabilitySql } from './teacher-availability';
 import { isDeepStrictEqual } from 'node:util';
 import {
   BadRequestException,
@@ -594,8 +594,8 @@ export class OperationsService implements OnModuleInit, OnModuleDestroy {
         where = this.candidateSql(w, ctx, q.date, exact ? undefined : q.search, q.candidateId);
       const [data, total] = await Promise.all([
         tx.$queryRaw<
-          { id: string; name: string; email: string; dni: string | null; availabilityRegistered: boolean }[]
-        >`SELECT u.id,${w.subjectRole === 'profesor' && !w.coverageOperationId ? availabilityRegisteredSql : Prisma.sql`true`} AS "availabilityRegistered",COALESCE(NULLIF(BTRIM(concat_ws(' ',p.first_name,p.last_name)),''),u.email) AS name,u.email,p.dni ${where} ORDER BY "availabilityRegistered" DESC,u.email LIMIT 20 OFFSET ${(page - 1) * 20}`,
+          { id: string; name: string; email: string; dni: string | null; availability: string }[]
+        >`SELECT * FROM (SELECT u.id,${w.subjectRole === 'profesor' && !w.coverageOperationId ? teacherAvailabilityConditions(q.date, w.blocks, w.courseId).availability : Prisma.sql`'COVERS'`} AS availability,COALESCE(NULLIF(BTRIM(concat_ws(' ',p.first_name,p.last_name)),''),u.email) AS name,u.email,p.dni ${where} ) c ORDER BY array_position(ARRAY['COVERS','UNREGISTERED','OUTSIDE'],c.availability),c.email LIMIT 20 OFFSET ${(page - 1) * 20}`,
         tx.$queryRaw<{ total: number }[]>`SELECT count(*)::int total ${where}`,
       ]);
       const people=await requestPeople(tx,data.map(p=>p.id));

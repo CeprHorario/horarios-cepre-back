@@ -25,6 +25,7 @@ import {
   describeBlocks,
   describeCoverage,
   limaDate as displayDate,
+  noteCorrectedNoTeacher,
   noteRevokedAbsence,
   notifyDocumentPending,
   notifyReplacementTeacher,
@@ -759,6 +760,11 @@ export class SessionJournalService {
               }:{effectiveMonitorId:person.id,effectiveSnapshot:json({...r.effectiveSnapshot as Prisma.JsonObject,MONITOR:person})}),
             },
           });
+          if (dto.kind === 'TEACHER' && r.classState === 'SD')
+            await noteCorrectedNoTeacher(tx, actor, {
+              ...r,
+              classState: dto.mode === 'EMERGENCY' ? 'RE' : 'RN',
+            });
           await this.records.audit(
             tx,
             actor,

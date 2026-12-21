@@ -103,22 +103,26 @@ suite('Adelanto de un día académico al domingo previo',()=>{
   await db.schedule.create({data:{weekday:'Domingo',classId:f.classId,courseId:1,hourSessionId:1,teacherId:person.id}});
   try{expect((await candidates()).data.some(row=>row.id===user.id)).toBe(false);}finally{await db.schedule.deleteMany({where:{weekday:'Domingo',teacherId:person.id}});}
  });
- it('la propuesta manual RN del domingo usa la disponibilidad del día académico aunque el plan no indique el día',async()=>{
+ it('en jornada adelantada la disponibilidad del día académico prioriza, pero solo los cruces descartan',async()=>{
   const db=f.client();
-  const teacher=async(email:string,weekday:'Miercoles'|'Viernes')=>{const user=await db.user.create({data:{email,role:'profesor'}});const person=await db.teacher.create({data:{userId:user.id,courseId:1,maxHours:40,jobStatus:'FreeTime'}});await db.teacherAvailability.create({data:{teacherId:person.id,weekday,startMinute:960,endMinute:1320}});return person;};
-  const available=await teacher('rn-advance@test.invalid','Miercoles');await teacher('rn-friday@test.invalid','Viernes');
+  const teacher=async(email:string,weekday?:'Miercoles'|'Viernes')=>{const user=await db.user.create({data:{email,role:'profesor'}});const person=await db.teacher.create({data:{userId:user.id,courseId:1,maxHours:40,jobStatus:'FreeTime'}});if(weekday)await db.teacherAvailability.create({data:{teacherId:person.id,weekday,startMinute:960,endMinute:1320}});return person;};
+  const available=await teacher('rn-advance@test.invalid','Miercoles');await teacher('rn-friday@test.invalid','Viernes');await teacher('rn-none@test.invalid');const busy=await teacher('rn-busy@test.invalid','Miercoles');
   // Simula que la búsqueda del plan semanal falla: antes caía al domingo, sin disponibilidad registrada.
   await f.pg.query(`UPDATE "${f.schema}".session_week_plans SET advanced_weekday=NULL WHERE week_start='2026-11-23'`);
   try{
    await clock.set(new Date('2026-11-22T21:05Z'),0);
    const record=await db.classSessionRecord.findFirstOrThrow({where:{academicDate:new Date('2026-11-25'),period:1}});
    const propose=(replacementEmail:string,expectedVersion:number)=>run('admin',()=>records.update(f.principals.admin,record.id,{replacementEmail,operationId:randomUUID(),classState:'RN',expectedVersion,reason:'Reemplazo en jornada adelantada'}));
-   await expect(propose('rn-friday@test.invalid',record.version)).rejects.toThrow('no registró disponibilidad el miércoles (día académico de esta jornada adelantada)');
+   const other=await db.class.create({data:{name:'Cruce adelantado',idSede:1,areaId:1,shiftId:record.shiftId}});
+   await db.schedule.create({data:{weekday:'Miercoles',teacherId:busy.id,classId:other.id,courseId:1,hourSessionId:record.hourSessionId}});
+   const people=await run('admin',()=>records.people(f.principals.admin,record.id,{kind:'TEACHER',search:'rn-',page:1,limit:25})) as unknown as {data:{email:string;availability:string}[]};
+   expect(people.data.map(p=>[p.email,p.availability])).toEqual([['rn-advance@test.invalid','COVERS'],['rn-none@test.invalid','UNREGISTERED'],['rn-friday@test.invalid','OUTSIDE']]);
+   await expect(propose('rn-busy@test.invalid',record.version)).rejects.toThrow('tiene clase de');
    await propose('rn-advance@test.invalid',record.version);
    const updated=await db.classSessionRecord.findUniqueOrThrow({where:{id:record.id}});
    expect(updated).toMatchObject({classState:'RN',effectiveTeacherId:available.id});
    expect(await db.sessionCoverage.count({where:{recordId:record.id,kind:'TEACHER',teacherId:available.id,status:'PENDING'}})).toBe(1);
-  }finally{await f.pg.query(`UPDATE "${f.schema}".session_week_plans SET advanced_weekday=3 WHERE week_start='2026-11-23'`);}
+  }finally{await db.schedule.deleteMany({where:{teacherId:busy.id}});await f.pg.query(`UPDATE "${f.schema}".session_week_plans SET advanced_weekday=3 WHERE week_start='2026-11-23'`);}
  });
  it('revierte toda la semana ante un fallo y no permite reescribir la fecha académica',async()=>{
   await clock.set(new Date('2026-11-23T18:00Z'),0);
