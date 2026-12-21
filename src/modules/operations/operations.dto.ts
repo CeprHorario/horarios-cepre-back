@@ -84,8 +84,9 @@ export class TeachingReplacementQueryDto extends OperationPageDto {
 }
 export class PartObservationDto {
   @IsUUID('all') id: string;
-  @IsIn(['TEACHER', 'STUDENT', 'CLASSROOM']) target:
-    'TEACHER' | 'STUDENT' | 'CLASSROOM';
+  /** TEACHER: quien dicta (reemplazante si existe). TITULAR: el docente reemplazado. */
+  @IsIn(['TEACHER', 'TITULAR', 'STUDENT', 'CLASSROOM']) target:
+    'TEACHER' | 'TITULAR' | 'STUDENT' | 'CLASSROOM';
   @IsOptional() @IsString() @MaxLength(128) firstName?: string;
   @IsOptional() @IsString() @MaxLength(128) lastName?: string;
   @IsString() @MinLength(3) @MaxLength(2000) description: string;

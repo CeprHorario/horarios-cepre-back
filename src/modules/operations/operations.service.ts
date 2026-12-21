@@ -457,6 +457,34 @@ export class OperationsService implements OnModuleInit, OnModuleDestroy {
       AND NOT EXISTS(SELECT 1 FROM replacement_requests rr WHERE rr.id=cv.operation_id)
       GROUP BY cv.operation_id,rec.date,cv.kind,cv.mode ORDER BY rec.date DESC LIMIT 100`);
   }
+  /** Reemplazos registrados en el parte: por aprobar o aprobados sin documento del titular. */
+  async coverageReview(principal: SessionPrincipal, q: OperationPageDto) {
+    const ctx = await this.contexts.get(principal);
+    if (ctx.actor.role !== Role.ADMIN)
+      throw new ForbiddenException('Solo administración aprueba reemplazos');
+    return this.tx(ctx, async (tx) => {
+      const base = Prisma.sql`FROM session_coverages cv JOIN class_session_records rec ON rec.id=cv.record_id
+        JOIN classes cl ON cl.id=rec.class_id JOIN courses co ON co.id=rec.course_id
+        LEFT JOIN teachers t ON t.id=rec.titular_teacher_id LEFT JOIN users tu ON tu.id=t.user_id LEFT JOIN user_profiles tp ON tp.user_id=tu.id
+        LEFT JOIN session_coverage_document_links link ON link.operation_id=cv.operation_id
+        LEFT JOIN replacement_requests doc ON doc.id=link.request_id
+        WHERE cv.kind='TEACHER' AND rec.deleted_at IS NULL 
+          AND NOT EXISTS(SELECT 1 FROM replacement_requests rr WHERE rr.id=cv.operation_id)
+          AND (cv.status='PENDING' OR (cv.status='AUTHORIZED' AND link.operation_id IS NULL))`;
+      const [data, [count]] = await Promise.all([
+        tx.$queryRaw`SELECT cv.id AS "coverageId",rec.id AS "recordId",rec.version,cv.status,cv.mode,rec.date,rec.period,
+            rec.scheduled_start AS start,rec.scheduled_end AS "end",(rec.actual_start IS NOT NULL OR rec.actual_end IS NOT NULL) AS started,
+            cl.name AS classroom,co.name AS course,COALESCE(NULLIF(BTRIM(concat_ws(' ',tp.first_name,tp.last_name)),''),tu.email) AS titular,
+            COALESCE(NULLIF(cv.person_snapshot->>'name',''),cv.person_snapshot->>'email') AS replacement,
+            cv.requested_by->>'email' AS "requestedBy",cv.requested_at AS "requestedAt",cv.reason,doc.status AS "documentStatus"
+          ${base} ORDER BY (cv.status='PENDING') DESC,rec.date DESC,rec.scheduled_start,cv.id LIMIT ${q.limit} OFFSET ${(q.page - 1) * q.limit}`,
+        tx.$queryRaw<
+          { total: number; pending: number }[]
+        >`SELECT count(*)::int total,(count(*) FILTER(WHERE cv.status='PENDING'))::int pending ${base}`,
+      ]);
+      return { data, ...count, page: q.page, limit: q.limit };
+    });
+  }
   async teachingReplacements(principal:SessionPrincipal,q:TeachingReplacementQueryDto) {
     const ctx=await this.contexts.get(principal);
     if(ctx.actor.role!==Role.TEACHER)throw new ForbiddenException('Solo el docente consulta sus coberturas');

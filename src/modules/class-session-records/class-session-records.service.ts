@@ -1,4 +1,5 @@
 import { availabilityWeekday } from './session-week';
+import { hasOpenRequest, notifyDocumentPending } from './replacement-followup';
 import { enforceBlockTimes, timingResult } from './session-timing';
 import { signalNotificationRecipients } from '../operations/notification-signal';
 import {
@@ -821,6 +822,16 @@ export class ClassSessionRecordsService {
    * Aviso persistente del reemplazo. La campana se entera por su consulta/SSE;
    * pg_notify solo señaliza después del commit y no sustituye la fila persistida.
    */
+  async activeAdmins(): Promise<{ id: string; origin: string }[]> {
+    const admins = await this.prisma
+      .getClientForSchema('core_schema')
+      .user.findMany({
+        where: { role: String(Role.ADMIN), isActive: true },
+        select: { id: true },
+      });
+    return admins.map(({ id }) => ({ id, origin: 'core_schema' }));
+  }
+
   async notifyCoverage(
     tx: SessionTx,
     schema: string,
@@ -834,16 +845,7 @@ export class ClassSessionRecordsService {
     event: 'PROPOSED' | 'RESOLVED' | 'MONITOR_SUBSTITUTION',
     actor: SessionActor,
   ) {
-    const admins = await this.prisma
-      .getClientForSchema('core_schema')
-      .user.findMany({
-        where: { role: String(Role.ADMIN), isActive: true },
-        select: { id: true },
-      });
-    const recipients: { id: string; origin: string }[] = admins.map((a) => ({
-      id: a.id,
-      origin: 'core_schema',
-    }));
+    const recipients = await this.activeAdmins();
     if (record.supervisorId) {
       const supervisor = await tx.supervisor.findUnique({
         where: { id: record.supervisorId },
@@ -889,6 +891,21 @@ export class ClassSessionRecordsService {
       event === 'MONITOR_SUBSTITUTION'
         ? `${title}: ${snapshot.course ?? 'Curso'} · ${snapshot.className ?? 'Aula'} · ${record.period}º bloque · ${record.date.toISOString().slice(0, 10)}. No cambia la cuenta ni el aula.`
         : `${title}: ${snapshot.course ?? 'Curso'} · ${snapshot.className ?? 'Aula'} · ${record.period}º bloque · ${record.date.toISOString().slice(0, 10)}. La autorización no confirma el dictado.`;
+    // Solo administración aprueba: su aviso dice por qué debe intervenir y dónde.
+    const requested =
+      event === 'PROPOSED' && coverage.kind === 'TEACHER'
+        ? await hasOpenRequest(tx, [record])
+        : false;
+    const adminTitle =
+      event === 'PROPOSED' && coverage.kind === 'TEACHER'
+        ? requested
+          ? 'Reemplazo por aprobar: el titular tiene una solicitud en trámite'
+          : 'Reemplazo sin solicitud en el sistema: requiere tu aprobación'
+        : title;
+    const adminMessage =
+      adminTitle === title
+        ? message
+        : `${snapshot.course ?? 'Curso'} · ${snapshot.className ?? 'Aula'} · ${record.period}º bloque · ${record.date.toISOString().slice(0, 10)}. Apruébalo o recházalo en Solicitudes; el documento del titular puede adjuntarse después.`;
     const kind =
       event === 'PROPOSED'
         ? 'part.replacement.proposed'
@@ -900,7 +917,7 @@ export class ClassSessionRecordsService {
         ? `part-monitor:${coverage.id}:substitution`
         : `part-coverage:${coverage.id}:${event.toLowerCase()}:${coverage.status}`);
     await tx.$executeRaw`INSERT INTO public.operation_notifications(recipient_id,recipient_origin,process_schema,kind,title,message,dedupe_key)
-      SELECT x.id::uuid,x.origin,${schema},${kind},${title},${message},${dedupe}
+      SELECT x.id::uuid,x.origin,${schema},${kind},CASE WHEN x.origin='core_schema' THEN ${adminTitle} ELSE ${title} END,CASE WHEN x.origin='core_schema' THEN ${adminMessage} ELSE ${message} END,${dedupe}
       FROM jsonb_to_recordset(${JSON.stringify(unique)}::jsonb) x(id text,origin text)
       ON CONFLICT(recipient_id,recipient_origin,dedupe_key) DO NOTHING`;
     await signalNotificationRecipients(tx, schema, unique);
@@ -1161,6 +1178,13 @@ export class ClassSessionRecordsService {
             'PROPOSED',
             actor,
           );
+          await notifyDocumentPending(
+            tx,
+            actor.schema,
+            [record],
+            coverage.operationId,
+            'PENDING',
+          );
           if(dto.classState==='RN')return {classState:'RN',effectiveTeacherId:candidate.id,effectiveSnapshot:json({...record.effectiveSnapshot as Prisma.JsonObject,TEACHER:person})};
           return {};
         }
@@ -1365,13 +1389,7 @@ export class ClassSessionRecordsService {
           tx,
           actor,
           {...record,effectiveTeacherId:typeof data.effectiveTeacherId==='string'?data.effectiveTeacherId:record.effectiveTeacherId},
-          data.structuredObservations === undefined
-            ? undefined
-            : (data.structuredObservations as unknown as {target:string;description:string}[])
-                .filter((o) => o.target === 'TEACHER')
-                .map((o) => o.description.trim())
-                .sort()
-                .join('\n'),
+          data.structuredObservations,
           now,
         );
         return data;

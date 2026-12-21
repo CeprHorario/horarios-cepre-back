@@ -83,6 +83,14 @@ export class OperationsController {
   @Get('document-pending')
   @Authorization({roles:[Role.TEACHER,Role.MONITOR],permission:'operations.requests.pending-documents'})
   pendingDocuments(@Req() req:AuthenticatedRequest){return this.service.pendingDocuments(req.user);}
+  @Get('coverage-review')
+  @Authorization({ adminOnly: true, permission: 'operations.coverage-review' })
+  coverageReview(
+    @Req() req: AuthenticatedRequest,
+    @Query() q: OperationPageDto,
+  ) {
+    return this.service.coverageReview(req.user, q);
+  }
   @Get('candidates')
   @Authorization({ roles, permission: 'operations.candidates' })
   candidates(

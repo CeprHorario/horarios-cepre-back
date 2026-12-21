@@ -10,9 +10,21 @@ import {
   Injectable,
   Logger,
 } from '@nestjs/common';
-import { Prisma, PrismaClient } from '../../generated/prisma/client';
+import {
+  Prisma,
+  PrismaClient,
+  type ClassSessionRecord,
+} from '../../generated/prisma/client';
 import { Role } from '@modules/auth/decorators/authorization.decorator';
 import { ClassSessionRecordsService } from './class-session-records.service';
+import {
+  absenceNote,
+  describeBlocks,
+  noteRevokedAbsence,
+  notifyDocumentPending,
+  openTitularAbsence,
+  sendNotice,
+} from './replacement-followup';
 import {
   CoverageDto,
   GrantDto,
@@ -638,6 +650,8 @@ export class SessionJournalService {
           if(work.some((r,i)=>r.classId!==work[0].classId||r.shiftId!==work[0].shiftId||+r.date!==+work[0].date||(dto.kind==='TEACHER'&&r.courseId!==work[0].courseId)||(i>0&&r.period!==work[i-1].period+1)))throw new BadRequestException('Selecciona solo bloques consecutivos de la misma clase');
         }
         const result: unknown[] = [];
+        const covered: ClassSessionRecord[] = [];
+        let replacementName = '';
         // Global order prevents deadlocks for overlapping bulk operations.
         for (const target of [...dto.targets].sort(
           (a, b) => a.recordId - b.recordId,
@@ -750,11 +764,77 @@ export class SessionJournalService {
               actor,
             );
           result.push(coverage);
+          covered.push(r);
+          replacementName = person.name || person.email;
+        }
+        if (dto.kind === 'TEACHER') {
+          if (dto.mode === 'EMERGENCY')
+            await this.registerEmergency(
+              tx,
+              actor,
+              covered,
+              replacementName,
+              dto.reason,
+              operationId,
+            );
+          await notifyDocumentPending(
+            tx,
+            actor.schema,
+            covered,
+            operationId,
+            'AUTHORIZED',
+          );
         }
         return { operationId, data: result };
       },
       15000,
     );
+  }
+
+  /** RE: aviso informativo a administración y supervisión, e incidencia al titular que no avisó. */
+  private async registerEmergency(
+    tx: SessionTx,
+    actor: SessionActor,
+    covered: ClassSessionRecord[],
+    replacementName: string,
+    reason: string,
+    operationId: string | null,
+  ) {
+    const now = await this.records.now(tx);
+    // En la práctica hay un titular; si los bloques tienen varios, cada uno responde por los suyos.
+    for (const titular of new Set(covered.map((r) => r.titularTeacherId))) {
+      const records = covered.filter((r) => r.titularTeacherId === titular);
+      const result = await openTitularAbsence(
+        tx,
+        actor,
+        records,
+        replacementName,
+        reason,
+        now,
+      );
+      const recipients = await this.records.activeAdmins();
+      if (records[0].supervisorId) {
+        const supervisor = await tx.supervisor.findUnique({
+          where: { id: records[0].supervisorId },
+          include: { users: true },
+        });
+        if (supervisor?.users.isActive)
+          recipients.push({ id: supervisor.userId, origin: actor.schema });
+      }
+      await sendNotice(
+        tx,
+        actor.schema,
+        recipients.filter(
+          (r) => r.id !== actor.id || r.origin !== actor.origin,
+        ),
+        {
+          kind: 'part.emergency.registered',
+          title: 'Reemplazo de emergencia registrado',
+          message: `${describeBlocks(records)}. Cubre ${replacementName}. ${absenceNote(result)}`,
+          dedupe: `part-emergency:${operationId ?? records[0].id}:${records[0].id}`,
+        },
+      );
+    }
   }
 
   async coverageConflict(
@@ -881,6 +961,24 @@ export class SessionJournalService {
                 effectiveSnapshot:json({...r.effectiveSnapshot as Prisma.JsonObject,TEACHER:coverage.personSnapshot}),
                 ...(coverage.mode==='EMERGENCY'?{actualStart:r.scheduledStart,actualEnd:r.scheduledEnd,teachingStatus:'TAUGHT',titularOutcome:'ABSENT'}:{})}
             : {}),
+          // El RN provisional ya figuraba en el parte: rechazarlo lo retira, salvo que la clase
+          // tenga horas registradas (los hechos ejecutados no se borran; se corrigen en el parte).
+          ...(dto.status === 'REJECTED' &&
+          coverage.kind === 'TEACHER' &&
+          r.classState === 'RN' &&
+          r.effectiveTeacherId === coverage.teacherId &&
+          !r.actualStart &&
+          !r.actualEnd
+            ? {
+                classState: null,
+                effectiveTeacherId: null,
+                titularOutcome: 'UNKNOWN',
+                effectiveSnapshot: json({
+                  ...(r.effectiveSnapshot as Prisma.JsonObject),
+                  TEACHER: null,
+                }),
+              }
+            : {}),
         },
       });
       await this.records.audit(
@@ -900,6 +998,35 @@ export class SessionJournalService {
         'RESOLVED',
         actor,
       );
+      if (coverage.kind === 'TEACHER') {
+        const person = coverage.personSnapshot as {
+          name?: string;
+          email?: string;
+        };
+        if (dto.status === 'AUTHORIZED') {
+          if (coverage.mode === 'EMERGENCY')
+            await this.registerEmergency(
+              tx,
+              actor,
+              [r],
+              person.name || person.email || 'Reemplazante',
+              coverage.reason ?? dto.reason,
+              coverage.operationId,
+            );
+          await notifyDocumentPending(
+            tx,
+            actor.schema,
+            [r],
+            coverage.operationId,
+            'AUTHORIZED',
+          );
+        } else if (
+          dto.status === 'REVOKED' &&
+          coverage.mode === 'EMERGENCY' &&
+          r.titularTeacherId
+        )
+          await noteRevokedAbsence(tx, actor, r, dto.reason);
+      }
       return updated;
     });
   }
