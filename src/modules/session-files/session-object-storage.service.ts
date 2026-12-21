@@ -70,20 +70,48 @@ export class SessionObjectStorage {
       .createReadStream({ validation: false });
     const chunks: Buffer[] = [];
     let size = 0;
-    const timer = setTimeout(() => stream.destroy(new Error('Storage read timed out')), timeout);
-    timer.unref();
-    try { for await (const chunk of stream as AsyncIterable<unknown>) {
-      if (!Buffer.isBuffer(chunk))
-        throw new Error('Unexpected storage response');
-      const bytes = chunk;
-      size += bytes.length;
-      if (size > MAX_SESSION_FILE_SIZE) {
-        stream.destroy();
-        throw new Error('Storage object too large');
+    let hasResponse = false;
+    let expired = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    stream.once('response', () => {
+      hasResponse = true;
+      // ponytail: SDK 7.16 pipes after emitting response. Drain late bytes
+      // without buffering or cutting concurrent requests via its shared agent.
+      // Replace this bounded drain with transport cancellation when supported.
+      if (expired) {
+        drainTimer = setTimeout(() => stream.destroy(), 10000);
+        drainTimer.unref();
       }
-      chunks.push(bytes);
+    });
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        expired = true;
+        reject(new Error('Storage read timed out'));
+        if (hasResponse) stream.destroy();
+      }, timeout);
+      timer.unref();
+    });
+    const read = async () => {
+      try {
+        for await (const chunk of stream as AsyncIterable<unknown>) {
+          if (!Buffer.isBuffer(chunk))
+            throw new Error('Unexpected storage response');
+          size += chunk.length;
+          if (size > MAX_SESSION_FILE_SIZE)
+            throw new Error('Storage object too large');
+          if (!expired) chunks.push(chunk);
+        }
+        return Buffer.concat(chunks);
+      } finally {
+        clearTimeout(drainTimer);
+      }
+    };
+    try {
+      return await Promise.race([deadline, read()]);
+    } finally {
+      clearTimeout(timer);
+      chunks.length = 0;
     }
-      return Buffer.concat(chunks);
-    } finally { clearTimeout(timer); }
   }
 }
