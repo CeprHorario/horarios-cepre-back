@@ -77,6 +77,28 @@ suite('Generación semanal de partes', () => {
     await expect(validate({endsOn:'2028-02-29T00:00:00Z'})).rejects.toMatchObject({status:400});
     await expect(validate({})).resolves.toMatchObject({endsOn:'2028-02-29'});
   });
+  it('una jornada completa no reintenta inserciones; agrega solo el bloque nuevo y no revive anulados',async()=>{
+    const db=fixture.client(),day='2026-11-16',where={date:new Date(day)};
+    await clock.set(new Date(day+'T14:00:00Z'),0);
+    const run=()=>{journal.forgetMaterialized(fixture.schema);return journal.materialize(db,fixture.schema,day);};
+    // ON CONFLICT DO NOTHING también consume la secuencia: si no avanza, no se reintentó ninguna inserción.
+    const sequence=async()=>(await db.$queryRawUnsafe<{value:string}[]>(`SELECT last_value::text AS value FROM "${fixture.schema}".class_session_records_id_seq`))[0].value;
+    const before=await db.classSessionRecord.findMany({where}),initial=await sequence();
+    expect(before).toHaveLength(1);
+    expect(await run()).toEqual({created:0});
+    expect(await sequence()).toBe(initial);
+    expect(await db.classSessionRecord.findMany({where})).toEqual(before);
+    const hour=await db.hourSession.create({data:{id:90,period:9,shiftId:1,startTime:new Date('1970-01-01T09:30Z'),endTime:new Date('1970-01-01T10:10Z')}});
+    const schedule=await db.schedule.create({data:{weekday:'Lunes',classId:fixture.classId,courseId:1,hourSessionId:hour.id}});
+    try{
+      expect(await run()).toEqual({created:1});
+      const added=await db.classSessionRecord.findFirstOrThrow({where:{...where,hourSessionId:hour.id}});
+      await db.classSessionRecord.update({where:{id:added.id},data:{deletedAt:new Date(day+'T14:00:00Z'),deletedBy:{},deletionReason:'Prueba'}});
+      expect(await run()).toEqual({created:0});
+      expect(await db.classSessionRecord.count({where:{...where,hourSessionId:hour.id}})).toBe(1);
+      expect(await db.classSessionRecord.findMany({where:{id:before[0].id}})).toEqual(before);
+    }finally{await db.schedule.delete({where:{id:schedule.id}}).catch(()=>undefined);}
+  });
   it('sin fin de turno pide configurarlo en tuteo',async()=>{
     const db=fixture.client();
     await db.shift.update({where:{id:1},data:{endTime:null}});

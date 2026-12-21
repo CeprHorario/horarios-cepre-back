@@ -174,15 +174,13 @@ export class ClassSessionRecordsController {
     @Query() query: SessionWorkspaceQueryDto,
   ) {
     const { client, schema, actor } = await this.records.context(req.user);
-    const now = await this.records.transaction(client, schema, (tx) =>
-      this.records.now(tx),
-    );
+    const now = await this.records.clock(client, schema);
     const today = new Intl.DateTimeFormat('en-CA', {
       timeZone: 'America/Lima',
     }).format(now);
     // Existing exception: only today's journal is materialized, idempotently, never history.
     if (!query.date || query.date === today)
-      await this.journal.materialize(client, schema, today, actor);
+      await this.journal.materialize(client, schema, today, actor, now);
     return this.records.workspace(req.user, query);
   }
   @Get()

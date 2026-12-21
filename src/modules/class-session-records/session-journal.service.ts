@@ -214,8 +214,9 @@ export class SessionJournalService {
     schema: string,
     date: string,
     actor = systemActor(schema),
+    now?: Date,
   ) {
-    const now = await this.records.transaction(client, schema, tx => this.records.now(tx));
+    now ??= await this.records.clock(client, schema);
     if (date !== limaDate(now)) throw new BadRequestException('Solo se materializa la jornada actual; no reconstruir historia con horario vigente');
     // Every workspace read triggers this; share one run per schema/date and skip
     // repeats for a minute so concurrent readers do not exhaust the pool.
@@ -396,8 +397,18 @@ export class SessionJournalService {
       'Viernes',
       'Sabado',
     ][day.getUTCDay()] as Prisma.EnumWeekdayFilter['equals'];
+    const weekdayCode = ['SUNDAY','MONDAY','TUESDAY','WEDNESDAY','THURSDAY','FRIDAY','SATURDAY'][day.getUTCDay()];
+    // Load only blocks without a record: rebuilding a complete day blocks the event loop for seconds.
+    // Both unique keys count, including logically deleted records, exactly as skipDuplicates does.
+    const missing = await tx.$queryRaw<{ id: number }[]>`SELECT s.id FROM schedules s WHERE s.weekday::text=${weekdayCode}
+      AND NOT EXISTS(SELECT 1 FROM class_session_records r WHERE r.date=${new Date(executionDate)}::date AND r.class_id=s.class_id AND r.hour_session_id=s.hour_session_id)
+      AND NOT EXISTS(SELECT 1 FROM class_session_records r WHERE COALESCE(r.academic_date,r.date)=${day}::date AND r.class_id=s.class_id AND r.hour_session_id=s.hour_session_id)`;
+    if (!missing.length) {
+      await applyApprovedReplacements(tx);
+      return { created: 0 };
+    }
     const schedules = await tx.schedule.findMany({
-      where: { weekday },
+      where: { weekday, id: { in: missing.map((s) => s.id) } },
       include: {
         clas: {
           include: {

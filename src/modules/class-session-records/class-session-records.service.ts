@@ -166,6 +166,15 @@ export class ClassSessionRecordsService {
     return record;
   }
 
+  /** Process clock without opening a transaction just to pin search_path. */
+  async clock(client: PrismaClient, schema: string): Promise<Date> {
+    assertSchemaName(schema);
+    const [row] = await client.$queryRaw<
+      { now: Date }[]
+    >`SELECT ${Prisma.raw(`"${schema}"`)}.session_clock_now() AS now`;
+    return row.now;
+  }
+
   async now(tx: SessionTx): Promise<Date> {
     const [row] = await tx.$queryRaw<
       { now: Date }[]
