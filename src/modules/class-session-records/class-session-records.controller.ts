@@ -315,7 +315,7 @@ export class ClassSessionRecordsController {
   @Authorization({ roles: readers, permission: 'class-session-records.people' })
   @ApiOperation({
     summary:
-      'Personas activas para un parte autorizado; no garantiza disponibilidad',
+      'Reemplazantes del bloque: docentes del curso disponibles o monitores compatibles',
   })
   people(
     @Req() req: AuthRequest,

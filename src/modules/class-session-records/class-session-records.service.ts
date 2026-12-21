@@ -36,7 +36,7 @@ import { syncPartObservations } from './part-observations';
 import { workspaceColumns, WorkspaceRow } from './session-workspace';
 import { observationMetadata } from './observation-metadata';
 import { createHash } from 'node:crypto';
-import { assertPartTeacherAvailable, teacherAvailabilitySql } from '../operations/teacher-availability';
+import { assertPartTeacherAvailable, availabilityRegisteredSql, teacherAvailabilitySql } from '../operations/teacher-availability';
 
 @Injectable()
 export class ClassSessionRecordsService {
@@ -775,10 +775,65 @@ export class ClassSessionRecordsService {
       };
       const origin=await tx.class.findUniqueOrThrow({where:{id:record.classId}});
       const minute=(value:Date)=>{const d=new Date(+value-5*3600000);return d.getUTCHours()*60+d.getUTCMinutes();};
-      const blocks=[{start:record.scheduledStart.toISOString(),end:record.scheduledEnd.toISOString(),startMinute:minute(record.scheduledStart),endMinute:minute(record.scheduledEnd)}];
-      const eligible=query.kind==='TEACHER'?await tx.$queryRaw<{id:string}[]>`SELECT person.id FROM teachers person JOIN users u ON u.id=person.user_id WHERE u.is_active AND person.id IS DISTINCT FROM ${record.titularTeacherId}::uuid ${teacherAvailabilitySql(record.date.toISOString().slice(0,10),blocks,record.courseId,[record.id],record.academicDate?.toISOString().slice(0,10))}`:null;
-      const shiftEligible=query.shiftId?await tx.$queryRaw<{id:string}[]>`SELECT fa.teacher_id AS id FROM teacher_availabilities fa JOIN shifts sh ON sh.id=${query.shiftId} WHERE fa.weekday::text=${availabilityWeekday(record.date.toISOString().slice(0,10),record.academicDate?.toISOString().slice(0,10))} AND fa.start_minute<EXTRACT(HOUR FROM sh.end_time)*60+EXTRACT(MINUTE FROM sh.end_time) AND fa.end_minute>EXTRACT(HOUR FROM sh.start_time)*60+EXTRACT(MINUTE FROM sh.start_time)`:null;
-      const teacherWhere={courseId:record.courseId,user,...(eligible?{id:{in:eligible.filter(p=>!shiftEligible||shiftEligible.some(s=>s.id===p.id)).map(p=>p.id)}}:{})};
+      const covered = [record];
+      for (const other of new Set((query.recordIds ?? '').split(',').filter(Boolean).map(Number))) {
+        if (other === record.id) continue;
+        const next = await this.authorizeRecord(tx, actor, other, false, true);
+        if (next.classId !== record.classId || +next.date !== +record.date || (query.kind === 'TEACHER' && next.courseId !== record.courseId))
+          throw new BadRequestException('Los bloques deben ser de la misma clase y fecha');
+        covered.push(next);
+      }
+      const blocks = covered.map((r) => ({
+        start: r.scheduledStart.toISOString(),
+        end: r.scheduledEnd.toISOString(),
+        startMinute: minute(r.scheduledStart),
+        endMinute: minute(r.scheduledEnd),
+      }));
+      if (query.kind === 'TEACHER') {
+        const date = record.date.toISOString().slice(0, 10),
+          academic = record.academicDate?.toISOString().slice(0, 10);
+        const name = Prisma.sql`BTRIM(concat_ws(' ',p.first_name,p.last_name))`;
+        // Cada palabra debe aparecer en el nombre o el correo: admite nombre y apellido juntos.
+        const words = (search ?? '')
+          .split(/\s+/)
+          .filter(Boolean)
+          .map((word) => {
+            const like = `%${word.replace(/[\\%_]/g, '\\$&')}%`;
+            return Prisma.sql`AND (${name} ILIKE ${like} OR u.email ILIKE ${like})`;
+          });
+        const from = Prisma.sql`FROM teachers person JOIN users u ON u.id=person.user_id LEFT JOIN user_profiles p ON p.user_id=u.id
+          WHERE u.is_active AND u.role='profesor' AND person.id IS DISTINCT FROM ${record.titularTeacherId}::uuid
+          ${teacherAvailabilitySql(
+            date,
+            blocks,
+            record.courseId,
+            covered.map((r) => r.id),
+            academic,
+          )}
+          ${words.length ? Prisma.join(words, ' ') : Prisma.empty}
+          ${
+            query.shiftId
+              ? Prisma.sql`AND (NOT ${availabilityRegisteredSql} OR EXISTS(SELECT 1 FROM teacher_availabilities fa JOIN shifts sh ON sh.id=${query.shiftId}
+              WHERE fa.teacher_id=person.id AND fa.weekday::text=${availabilityWeekday(date, academic)}
+              AND fa.start_minute<EXTRACT(HOUR FROM sh.end_time)*60+EXTRACT(MINUTE FROM sh.end_time)
+              AND fa.end_minute>EXTRACT(HOUR FROM sh.start_time)*60+EXTRACT(MINUTE FROM sh.start_time)))`
+              : Prisma.empty
+          }`;
+        const data = await tx.$queryRaw<
+          {
+            id: string;
+            name: string;
+            email: string;
+            availabilityRegistered: boolean;
+          }[]
+        >`SELECT person.id,${name} AS name,u.email,${availabilityRegisteredSql} AS "availabilityRegistered" ${from}
+          ORDER BY "availabilityRegistered" DESC,p.last_name,p.first_name,person.id
+          LIMIT ${query.limit} OFFSET ${(query.page - 1) * query.limit}`;
+        const [{ total }] = await tx.$queryRaw<
+          { total: number }[]
+        >`SELECT count(*)::int AS total ${from}`;
+        return { data, total, page: query.page, limit: query.limit };
+      }
       const monitors=await tx.$queryRaw<{id:string}[]>`SELECT m.id FROM monitors m JOIN classes cl ON cl.monitor_id=m.id WHERE cl.area_id=${origin.areaId} AND m.id IS DISTINCT FROM ${record.titularMonitorId}::uuid
         AND (${query.sameTurn??false} OR cl.shift_id<>${record.shiftId})
         AND NOT EXISTS(SELECT 1 FROM replacement_requests rr WHERE rr.replacement_user_id=m.user_id AND rr.status='APPROVED' AND rr.subject_role='monitor' AND rr.date=${record.date}::date AND rr.class_id<>${record.classId}::uuid)
@@ -798,19 +853,10 @@ export class ClassSessionRecordsService {
           },
         },
       } as const;
-      const [data, total] =
-        query.kind === 'TEACHER'
-          ? await Promise.all([
-              tx.teacher.findMany({
-                ...options,
-                where: teacherWhere,
-              }),
-              tx.teacher.count({ where: teacherWhere }),
-            ])
-          : await Promise.all([
-              tx.monitor.findMany({ ...options, where: monitorWhere }),
-              tx.monitor.count({ where: monitorWhere }),
-            ]);
+      const [data, total] = await Promise.all([
+        tx.monitor.findMany({ ...options, where: monitorWhere }),
+        tx.monitor.count({ where: monitorWhere }),
+      ]);
       return {
         data: data.map(({ id, user }) => ({
           id,

@@ -182,6 +182,8 @@ export class RecoveryDto extends DateDto {
   @ApiProperty() @IsString() @MinLength(3) @MaxLength(2000) reason: string;
 }
 export class SessionPeopleQueryDto {
+  /** Otros bloques que cubrirá la misma persona: debe estar disponible en todos. */
+  @IsOptional() @Matches(/^\d{1,9}(,\d{1,9}){0,19}$/) recordIds?:string;
   @IsOptional() @Type(()=>Number) @IsInt() @Min(1) shiftId?:number;
   @IsOptional() @IsBoolean() @Transform(({value}:{value:unknown})=>value==='true'?true:value==='false'?false:value) sameTurn?:boolean;
   @ApiProperty({ enum: ['TEACHER', 'MONITOR'] })

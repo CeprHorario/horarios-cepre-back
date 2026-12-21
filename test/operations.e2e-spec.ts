@@ -325,8 +325,10 @@ suite('Solicitudes: aprobaciÃ³n, reservas y excepciones diarias', () => {
       }),
     ).rejects.toThrow();
     await service.decide(fixture.principals.coordinator,request.id,{expectedVersion:1,status:'APPROVED',reason:'Conformidad del coordinador de curso'});
-    await db.teacherAvailability.deleteMany({
+    // Cambió su disponibilidad y ya no cubre el bloque.
+    await db.teacherAvailability.updateMany({
       where: { teacherId: teacher.id },
+      data: { startMinute: 0, endMinute: 60 },
     });
     await expect(
       service.decide(fixture.principals.admin, request.id, {

@@ -461,6 +461,115 @@ suite(
       expect(rows[0].message).not.toContain('incidencia');
     });
 
+    it('ofrece solo docentes del curso libres y distingue «sin registrar» de «no disponible»', async () => {
+      const classId = await room(),
+        first = await part(classId),
+        second = await part(classId);
+      const minute = (d: Date) =>
+        (d.getUTCHours() - 5) * 60 + d.getUTCMinutes();
+      const course = await db().course.create({
+        data: { id: 90, name: `Otro curso ${randomUUID().slice(0, 8)}` },
+      });
+      const teacher = async (
+        lastName: string,
+        availability: [string, number, number][] = [],
+        courseId = 1,
+      ) => {
+        const user = await db().user.create({
+          data: {
+            email: `cand-${lastName.toLowerCase()}@test.invalid`,
+            role: 'profesor',
+            userProfile: { create: { firstName: 'Candidato', lastName } },
+          },
+        });
+        const { id } = await db().teacher.create({
+          data: { userId: user.id, courseId, jobStatus: 'PartTime' },
+        });
+        for (const [weekday, startMinute, endMinute] of availability)
+          await db().teacherAvailability.create({
+            data: {
+              teacherId: id,
+              weekday: weekday as 'Martes',
+              startMinute,
+              endMinute,
+            },
+          });
+        return id;
+      };
+      await teacher('Libre', [['Martes', 0, 1440]]);
+      await teacher('Parcial', [
+        ['Martes', minute(first.scheduledStart), minute(first.scheduledEnd)],
+      ]);
+      await teacher('Sinregistro');
+      await teacher('Otrodia', [['Miercoles', 0, 1440]]);
+      await teacher('Otrocurso', [['Martes', 0, 1440]], course.id);
+      // Sin disponibilidad cargada, un cruce de horario sigue descartándolo.
+      const busy = await teacher('Ocupado');
+      await db().schedule.create({
+        data: {
+          classId: await room(),
+          courseId: 1,
+          teacherId: busy,
+          hourSessionId: first.hourSessionId,
+          weekday: 'Martes',
+        },
+      });
+      const list = async (query: object = {}) =>
+        (await as('monitor', (p) =>
+          records.people(p, first.id, {
+            kind: 'TEACHER',
+            search: 'cand-',
+            page: 1,
+            limit: 25,
+            ...query,
+          }),
+        )) as unknown as {
+          data: {
+            name: string;
+            email: string;
+            availabilityRegistered: boolean;
+          }[];
+          total: number;
+        };
+      const names = (r: Awaited<ReturnType<typeof list>>) =>
+        r.data.map((p) => [p.name, p.availabilityRegistered]);
+      expect(names(await list())).toEqual([
+        ['Candidato Libre', true],
+        ['Candidato Parcial', true],
+        ['Candidato Sinregistro', false],
+      ]);
+      // Emergencia en varios bloques: libre en todos, no solo en el primero.
+      expect(
+        names(await list({ recordIds: `${first.id},${second.id}` })),
+      ).toEqual([
+        ['Candidato Libre', true],
+        ['Candidato Sinregistro', false],
+      ]);
+      expect((await list({ search: 'candidato libre' })).total).toBe(1);
+      await expect(
+        list({ recordIds: `${(await part(await room())).id}` }),
+      ).rejects.toMatchObject({ status: 400 });
+
+      const proposeWith = (email: string) =>
+        as('monitor', (p) =>
+          records.update(p, first.id, {
+            expectedVersion: first.version,
+            classState: 'RN',
+            replacementEmail: email,
+            operationId: randomUUID(),
+          }),
+        );
+      await expect(
+        proposeWith('cand-otrodia@test.invalid'),
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        proposeWith('cand-ocupado@test.invalid'),
+      ).rejects.toMatchObject({ status: 400 });
+      expect(
+        (await proposeWith('cand-sinregistro@test.invalid')).classState,
+      ).toBe('RN');
+    });
+
     it('las observaciones del titular y del reemplazante van al historial de cada uno', async () => {
       const classId = await room(),
         record = await part(classId);

@@ -675,7 +675,7 @@ suite('Partes integrados (JWT + guards + PostgreSQL)', () => {
         .effectiveTeacherId,
     ).toBe(teacherIds[1]);
   });
-  it('rechaza correo desconocido y ausencia de disponibilidad sin crear propuesta', async () => {
+  it('rechaza correo desconocido y disponibilidad que no cubre el bloque sin crear propuesta', async () => {
     const r = await fresh();
     for (const email of [
       'unknown@test.invalid',
@@ -688,7 +688,7 @@ suite('Partes integrados (JWT + guards + PostgreSQL)', () => {
         operationId: randomUUID(),
       }).expect(400);
     await db()
-      .$executeRaw`DELETE FROM teacher_availabilities WHERE teacher_id=${teacherIds[1]}::uuid`;
+      .$executeRaw`UPDATE teacher_availabilities SET start_minute=0,end_minute=1 WHERE teacher_id=${teacherIds[1]}::uuid`;
     try {
       await patch(r, {
         classState: 'RN',
@@ -696,6 +696,8 @@ suite('Partes integrados (JWT + guards + PostgreSQL)', () => {
         operationId: randomUUID(),
       }).expect(400);
     } finally {
+      await db()
+        .$executeRaw`DELETE FROM teacher_availabilities WHERE teacher_id=${teacherIds[1]}::uuid`;
       await db()
         .$executeRaw`INSERT INTO teacher_availabilities(teacher_id,weekday,start_minute,end_minute) SELECT ${teacherIds[1]}::uuid,day,0,1440 FROM unnest(enum_range(NULL::"Weekday")) day`;
     }
@@ -1192,7 +1194,12 @@ suite('Partes integrados (JWT + guards + PostgreSQL)', () => {
     expect(response.total).toBe(1);
     expect(response.data.map((p) => p.id).sort()).toEqual([teacherIds[1]]);
     for (const person of response.data)
-      expect(Object.keys(person).sort()).toEqual(['email', 'id', 'name']);
+      expect(Object.keys(person).sort()).toEqual([
+        'availabilityRegistered',
+        'email',
+        'id',
+        'name',
+      ]);
     expect(
       body<unknown>(
         await api(
@@ -1206,6 +1213,7 @@ suite('Partes integrados (JWT + guards + PostgreSQL)', () => {
           id: teacherIds[1],
           name: 'Ana Catalogo Prueba',
           email: 'replacement1@test.invalid',
+          availabilityRegistered: true,
         },
       ],
       total: 1,
