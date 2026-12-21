@@ -703,6 +703,213 @@ suite('Partes integrados (JWT + guards + PostgreSQL)', () => {
       await db().sessionCoverage.count({ where: { recordId: r.id } }),
     ).toBe(0);
   });
+  it('RN por correo explica por qué la persona no puede reemplazar (H06)', async () => {
+    const r = await fresh();
+    const message = async (email: string) =>
+      body<{ message: string }>(
+        await patch(r, {
+          classState: 'RN',
+          replacementEmail: email,
+          operationId: randomUUID(),
+        }).expect(400),
+      ).message;
+    for (const email of ['unknown@test.invalid', actor('supervisor').email])
+      expect(await message(email)).toBe(
+        'El correo no corresponde a un docente registrado en este proceso',
+      );
+    expect(await message('REPLACEMENT0@test.invalid')).toBe(
+      'Ese correo es del docente titular del bloque; indica a otra persona',
+    );
+    expect(await message('replacement2@test.invalid')).toMatch(
+      /^No se puede asignar: es docente de Other course y el bloque es de /,
+    );
+    await db().user.update({ where: { id: teacherUsers[1] }, data: { isActive: false } });
+    try {
+      expect(await message('replacement1@test.invalid')).toBe(
+        'La cuenta de ese correo no está activa como docente en este proceso',
+      );
+    } finally {
+      await db().user.update({ where: { id: teacherUsers[1] }, data: { isActive: true } });
+    }
+    const weekdays = ['Domingo','Lunes','Martes','Miercoles','Jueves','Viernes','Sabado'] as const;
+    const weekday = weekdays[r.date.getUTCDay()];
+    const clock = (time: Date) => new Date(`1970-01-01T${new Date(+time - 5 * 3600000).toISOString().slice(11, 19)}Z`);
+    const slot = await db().hourSession.create({
+      data: { shiftId: r.shiftId, period: 90, startTime: clock(r.scheduledStart), endTime: clock(r.scheduledEnd) },
+    });
+    const schedule = await db().schedule.create({
+      data: { classId: otherClass, hourSessionId: slot.id, courseId: r.courseId, teacherId: teacherIds[1], weekday },
+    });
+    const availability = { teacherId: teacherIds[1], weekday };
+    try {
+      await db().teacherAvailability.updateMany({ where: availability, data: { startMinute: 1, endMinute: 2 } });
+      const diagnostic = await message('replacement1@test.invalid');
+      expect(diagnostic).toContain('tiene clase');
+      expect(diagnostic).toContain('no tiene disponibilidad');
+      const otherRoom = await db().class.findUniqueOrThrow({ where: { id: otherClass } });
+      expect(diagnostic).not.toContain(otherRoom.name);
+      expect(diagnostic).not.toContain('00:01–00:02');
+    } finally {
+      await db().teacherAvailability.updateMany({ where: availability, data: { startMinute: 0, endMinute: 1440 } });
+      await db().schedule.delete({ where: { id: schedule.id } });
+      await db().hourSession.delete({ where: { id: slot.id } });
+    }
+    expect(await db().sessionCoverage.count({ where: { recordId: r.id } })).toBe(0);
+    await patch(r, {
+      classState: 'RN',
+      replacementEmail: 'replacement1@test.invalid',
+      operationId: randomUUID(),
+    }).expect(200);
+    expect(
+      await db().sessionCoverage.count({ where: { recordId: r.id, status: 'PENDING' } }),
+    ).toBe(1);
+  });
+  it('RN sin correo ni cobertura previa indica qué hacer según el rol (H05)', async () => {
+    const r = await fresh();
+    expect(
+      body<{ message: string }>(await patch(r, { classState: 'RN' }).expect(400)).message,
+    ).toBe(
+      'Para marcar RN escribe el correo del docente reemplazante; administración aprobará la propuesta',
+    );
+    expect(
+      body<{ message: string }>(
+        await patch(r, { classState: 'RN', reason: 'Corrección administrativa' }, 'admin').expect(400),
+      ).message,
+    ).toBe(
+      'Registra el reemplazo normal desde “Registrar reemplazo” o indica el correo del reemplazante',
+    );
+    expect(
+      body<{ message: string }>(await patch(r, { classState: 'RE' }).expect(400)).message,
+    ).toBe('Supervisión debe registrar el reemplazo de emergencia');
+  });
+  it('la tardanza automática solo se infiere con hora real de inicio (H01)', async () => {
+    const lateness = (id: number) =>
+      db().$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM public.operation_notifications
+        WHERE process_schema=${fixture.schema} AND kind='part.lateness.declared' AND dedupe_key LIKE ${`%:part:${id}:%`}`;
+    const policy = (record: ClassSessionRecord) =>
+      (record.timingPolicy as Prisma.JsonObject).automaticLateness;
+    // Sin hora real y con la tolerancia vencida (el bloque empezó hace una hora).
+    const normal = body<ClassSessionRecord>(await patch(await fresh(), { classState: 'N' }).expect(200));
+    expect(normal.classState).toBe('N');
+    expect(policy(normal)).not.toBe(true);
+    expect((await lateness(normal.id))[0].n).toBe(0);
+    const closed = await fresh();
+    await fixture.closeRecord(closed.id);
+    const corrected = body<ClassSessionRecord>(await api('post', `/${closed.id}/corrections`, 'admin')
+      .send({ expectedVersion: closed.version, classState: 'N', reason: 'Corrección administrativa' }).expect(201));
+    expect(corrected.classState).toBe('N');
+    expect(policy(corrected)).not.toBe(true);
+    const declared = body<ClassSessionRecord>(await patch(await fresh(), { classState: 'T' }).expect(200));
+    expect(declared.classState).toBe('T');
+    expect(policy(declared)).not.toBe(true);
+    for (const state of ['SD', 'RE', 'RN']) {
+      const r = await fresh();
+      if (state !== 'SD')
+        await db().sessionCoverage.create({
+          data: {
+            recordId: r.id,
+            kind: 'TEACHER',
+            teacherId: teacherIds[1],
+            mode: state === 'RE' ? 'EMERGENCY' : 'PLANNED',
+            status: 'AUTHORIZED' as const,
+            personSnapshot: {},
+            requestedBy: {},
+            requestedAt: new Date(),
+            reason: 'Cobertura de prueba',
+            operationId: randomUUID(),
+          },
+        });
+      const saved = body<ClassSessionRecord>(await patch(r, { classState: state }).expect(200));
+      expect(saved.classState).toBe(state);
+      expect(policy(saved)).not.toBe(true);
+    }
+    // Con hora real: límite exacto de tolerancia (5 min) queda N; un minuto después, T automática.
+    const within = await fresh();
+    const exact = body<ClassSessionRecord>(
+      await patch(within, { classState: 'N', actualStart: new Date(+within.scheduledStart + 5 * 60000).toISOString() }).expect(200),
+    );
+    expect(exact.classState).toBe('N');
+    const outside = await fresh();
+    const late = body<ClassSessionRecord>(
+      await patch(outside, { classState: 'N', actualStart: new Date(+outside.scheduledStart + 6 * 60000).toISOString() }).expect(200),
+    );
+    expect(late.classState).toBe('T');
+    expect(policy(late)).toBe(true);
+    expect((await lateness(late.id))[0].n).toBeGreaterThan(0);
+    // Corregir el inicio dentro de la tolerancia revierte la T automática.
+    const back = body<ClassSessionRecord>(
+      await patch(late, { actualStart: new Date(+outside.scheduledStart + 2 * 60000).toISOString() }).expect(200),
+    );
+    expect(back.classState).toBe('N');
+    expect(policy(back)).toBe(false);
+    // Residuo: T automática sin hora real (datos previos al arreglo).
+    const residual = async () => {
+      const r = await fresh();
+      return db().classSessionRecord.update({
+        where: { id: r.id },
+        data: { classState: 'T', timingPolicy: { ...(r.timingPolicy as Prisma.JsonObject), automaticLateness: true } },
+      });
+    };
+    const kept = body<ClassSessionRecord>(await patch(await residual(), { incidents: 'Nota sin cambio de estado' }).expect(200));
+    expect(kept.classState).toBe('T');
+    expect(policy(kept)).toBe(true);
+    const cleared = body<ClassSessionRecord>(await patch(await residual(), { classState: 'N' }).expect(200));
+    expect(cleared.classState).toBe('N');
+    expect(policy(cleared)).toBe(false);
+    const proposed = body<ClassSessionRecord>(await patch(await residual(), {
+      classState: 'RN', replacementEmail: 'replacement1@test.invalid', operationId: randomUUID(),
+    }).expect(200));
+    expect(proposed.classState).toBe('RN');
+    expect(policy(proposed)).toBe(false);
+  });
+  it('aviso de emergencia: horas de Lima, reintento detectado y otro motivo entregado (H03)', async () => {
+    const r = await db().classSessionRecord.update({
+      where: { id: (await fresh()).id },
+      data: { snapshot: { className: 'B-101', course: 'Matemática' } },
+    });
+    const send = (reason: string) =>
+      api('post', `/${r.id}/emergency-request`)
+        .send({ expectedVersion: r.version, reason })
+        .expect(201)
+        .then((res) => body<{ recordId: number; requested: boolean; duplicate: boolean; notified: number }>(res));
+    const notices = () =>
+      db().$queryRaw<{ recipient_id: string; title: string; message: string }[]>`SELECT recipient_id::text,title,message FROM public.operation_notifications
+        WHERE process_schema=${fixture.schema} AND kind='part.emergency.requested' AND dedupe_key LIKE ${`%:part:${r.id}:%`} ORDER BY id`;
+    const first = await send('QA uno');
+    expect(first).toEqual({ recordId: r.id, requested: true, duplicate: false, notified: 2 });
+    const sent = await notices();
+    expect(sent.map((n) => n.recipient_id).sort()).toEqual(
+      [actor('admin').userId, actor('supervisor').userId].sort(),
+    );
+    const hhmm = (d: Date) => new Date(+d - 5 * 3600000).toISOString().slice(11, 16);
+    const [y, m, d] = r.date.toISOString().slice(0, 10).split('-');
+    expect(sent[0].title).toBe(
+      `Emergencia en B-101 · Matemática · ${r.period}º bloque (${hhmm(r.scheduledStart)}–${hhmm(r.scheduledEnd)}): QA uno`,
+    );
+    expect(sent[0].message.startsWith(`${d}/${m}/${y} · bloque ${r.period}.`)).toBe(true);
+    for (const n of sent) expect(`${n.title} ${n.message}`).not.toMatch(/\d{4}-\d{2}-\d{2}|T\d{2}:\d{2}|Z\b/);
+    expect(await send('QA dos')).toMatchObject({ duplicate: false, notified: 2 });
+    expect(await notices()).toHaveLength(4);
+    expect(await send('  qa   DOS ')).toEqual({ recordId: r.id, requested: true, duplicate: true, notified: 0 });
+    expect(await notices()).toHaveLength(4);
+    expect(
+      await db().sessionAuditEvent.count({ where: { recordId: r.id, action: 'EMERGENCY_REQUESTED' } }),
+    ).toBe(3);
+    const other = await db().supervisor.findUniqueOrThrow({where:{userId:actor('otherSupervisor').userId}});
+    await db().classSessionRecord.update({ where: { id: r.id }, data: { supervisorId: other.id } });
+    expect(await send('QA dos')).toMatchObject({ duplicate: true, notified: 1 });
+    expect((await notices()).filter(n => n.recipient_id === actor('otherSupervisor').userId)).toHaveLength(1);
+    // Sin destinatarios activos: no es un duplicado.
+    await db().classSessionRecord.update({ where: { id: r.id }, data: { supervisorId: null } });
+    const core = fixture.coreSchema;
+    await db().$executeRawUnsafe(`UPDATE "${core}".users SET is_active=false WHERE id='${actor('admin').userId}'`);
+    try {
+      expect(await send('QA sin destinatarios')).toEqual({ recordId: r.id, requested: true, duplicate: false, notified: 0 });
+    } finally {
+      await db().$executeRawUnsafe(`UPDATE "${core}".users SET is_active=true WHERE id='${actor('admin').userId}'`);
+      await db().classSessionRecord.update({ where: { id: r.id }, data: { supervisorId: fixture.supervisorId } });
+    }
+  });
   it('dos RN provisionales concurrentes no ocupan al mismo docente en dos aulas', async () => {
     const first=await fresh(),second=await fresh();
     await db().classSessionRecord.update({where:{id:second.id},data:{date:first.date,classId:otherClass,scheduledStart:first.scheduledStart,scheduledEnd:first.scheduledEnd}});
@@ -1354,6 +1561,15 @@ suite('Partes integrados (JWT + guards + PostgreSQL)', () => {
       ),
     ).rejects.toThrow('Plazo cerrado');
     jest.restoreAllMocks();
+    const expired = await api('post', `/${r.id}/grants`, 'admin')
+      .send({
+        expectedVersion: 2,
+        accountId: actor().userId,
+        expiresAt: closed.editDeadline.toISOString(),
+        reason: 'Vencimiento ya pasado',
+      })
+      .expect(400);
+    expect(body<{ message: string }>(expired).message).toBe('El vencimiento debe ser posterior a la hora actual (hora de Lima)');
     await api('post', `/${r.id}/grants`, 'admin')
       .send({
         expectedVersion: 2,
@@ -2164,7 +2380,7 @@ suite('Partes integrados (JWT + guards + PostgreSQL)', () => {
     const current = await db().sessionOperationalConfig.findUniqueOrThrow({
       where: { id: 1 },
     });
-    await api('patch', '/configuration', 'admin')
+    const missingPeriod = await api('patch', '/configuration', 'admin')
       .send({
         expectedVersion: current.version,
         enabled: true,
@@ -2173,6 +2389,18 @@ suite('Partes integrados (JWT + guards + PostgreSQL)', () => {
         reason: 'Faltan fechas',
       })
       .expect(400);
+    expect(body<{ message: string }>(missingPeriod).message)
+      .toBe('Para habilitar la generación indica la fecha de inicio y la de fin');
+    const reversedPeriod = await api('patch', '/configuration', 'admin')
+      .send({ expectedVersion: current.version, enabled: true, startsOn: '2026-12-21', endsOn: '2026-12-20', reason: 'Fechas invertidas' })
+      .expect(400);
+    expect(body<{ message: string }>(reversedPeriod).message)
+      .toBe('La fecha de fin debe ser igual o posterior a la fecha de inicio');
+    for (const invalidField of ['startsOn', 'endsOn']) {
+      await api('patch', '/configuration', 'admin')
+        .send({ expectedVersion: current.version, enabled: false, [invalidField]: '2026-02-30', reason: 'Fecha inexistente' })
+        .expect(400);
+    }
     await api('patch', '/configuration', 'admin')
       .send({
         expectedVersion: current.version,

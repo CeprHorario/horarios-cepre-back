@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import type { ClassSessionRecord } from '../../generated/prisma/client';
+import { Prisma, type ClassSessionRecord } from '../../generated/prisma/client';
 import { signalNotificationRecipients } from '../operations/notification-signal';
+import { coverageDocumentGroups } from '../operations/coverage-work';
 import type { SessionActor, SessionTx } from './session.types';
 
 export interface NoticeRecipient {
@@ -11,21 +12,69 @@ export interface NoticeRecipient {
 export type AbsenceResult =
   'CREATED' | 'UPDATED' | 'REQUESTED' | 'NO_DNI' | 'NO_TITULAR';
 
-const lima = (instant: Date) =>
+export const lima = (instant: Date) =>
   new Date(+instant - 5 * 3600000).toISOString().slice(11, 16);
 
-/** "Salón · Curso · 3º y 4º bloque (09:30–10:55) · 2026-12-21" */
-export function describeBlocks(records: ClassSessionRecord[]) {
+/**
+ * Fecha para personas, `dd/mm/aaaa`.
+ * - `YYYY-MM-DD` o un `Date` a medianoche UTC (columna `date` de Prisma) se
+ *   muestran tal cual, sin desplazar el día.
+ * - Cualquier otro instante se convierte a hora de Lima (UTC−5, sin horario de verano).
+ */
+export function limaDate(value: Date | string): string {
+  const pure =
+    typeof value === 'string'
+      ? /^(\d{4})-(\d{2})-(\d{2})(?:T00:00:00(?:\.000)?Z)?$/.exec(value)
+      : null;
+  if (pure) return `${pure[3]}/${pure[2]}/${pure[1]}`;
+  const date = typeof value === 'string' ? new Date(value) : value;
+  if (Number.isNaN(+date)) return '';
+  const midnight =
+    date.getUTCHours() === 0 &&
+    date.getUTCMinutes() === 0 &&
+    date.getUTCSeconds() === 0 &&
+    date.getUTCMilliseconds() === 0;
+  const [y, m, d] = new Date(+date - (midnight ? 0 : 5 * 3600000))
+    .toISOString()
+    .slice(0, 10)
+    .split('-');
+  return `${d}/${m}/${y}`;
+}
+
+/** "Salón · Curso · 3º y 4º bloque (09:30–10:55) · 21/12/2026" */
+export function describeBlocks(
+  records: Pick<
+    ClassSessionRecord,
+    'period' | 'snapshot' | 'scheduledStart' | 'scheduledEnd' | 'date'
+  >[],
+) {
   const sorted = [...records].sort((a, b) => a.period - b.period),
     first = sorted[0],
     last = sorted[sorted.length - 1],
-    snapshot = first.snapshot as { className?: string; course?: string };
+    snapshot = (first.snapshot ?? {}) as {
+      className?: string;
+      course?: string;
+    };
   const periods = sorted.map((r) => `${r.period}º`);
   const label =
     periods.length > 1
       ? `${periods.slice(0, -1).join(', ')} y ${periods[periods.length - 1]} bloque`
       : `${periods[0]} bloque`;
-  return `${snapshot.className ?? 'Aula'} · ${snapshot.course ?? 'Curso'} · ${label} (${lima(first.scheduledStart)}–${lima(last.scheduledEnd)}) · ${first.date.toISOString().slice(0, 10)}`;
+  return `${snapshot.className ?? 'Aula'} · ${snapshot.course ?? 'Curso'} · ${label} (${lima(first.scheduledStart)}–${lima(last.scheduledEnd)}) · ${limaDate(first.date)}`;
+}
+
+type CoverageDescription = Parameters<typeof describeBlocks>[0][number] &
+  Partial<Pick<ClassSessionRecord, 'classId' | 'shiftId' | 'courseId'>>;
+
+export function describeCoverage(records: CoverageDescription[]) {
+  const groups = new Map<string, CoverageDescription[]>();
+  for (const record of [...records].sort((a, b) => +a.scheduledStart - +b.scheduledStart)) {
+    const key = `${record.classId}:${+record.date}:${record.shiftId}:${record.courseId}`;
+    const blocks = groups.get(key) ?? [];
+    blocks.push(record);
+    groups.set(key, blocks);
+  }
+  return [...groups.values()].map(describeBlocks).join('; ');
 }
 
 export function absenceNote(result: AbsenceResult) {
@@ -144,12 +193,14 @@ export async function sendNotice(
   const unique = [
     ...new Map(recipients.map((r) => [`${r.origin}:${r.id}`, r])).values(),
   ];
-  if (!unique.length) return;
-  await tx.$executeRaw`INSERT INTO public.operation_notifications(recipient_id,recipient_origin,process_schema,kind,title,message,dedupe_key)
+  if (!unique.length) return 0;
+  const inserted =
+    await tx.$executeRaw`INSERT INTO public.operation_notifications(recipient_id,recipient_origin,process_schema,kind,title,message,dedupe_key)
     SELECT x.id::uuid,x.origin,${schema},${notice.kind},${notice.title},${notice.message},${`${schema}:${notice.dedupe}`}
     FROM jsonb_to_recordset(${JSON.stringify(unique)}::jsonb) x(id text,origin text)
     ON CONFLICT(recipient_id,recipient_origin,dedupe_key) DO NOTHING`;
   await signalNotificationRecipients(tx, schema, unique);
+  return inserted;
 }
 
 /** El reemplazo puede estar aprobado: el documento lo debe siempre el titular. */
@@ -160,30 +211,209 @@ export async function notifyDocumentPending(
   operationId: string | null,
   status: 'PENDING' | 'AUTHORIZED',
 ) {
-  if (!operationId) return;
-  const ids = [
-    ...new Set(
-      records
-        .map((r) => r.titularTeacherId)
-        .filter((id): id is string => Boolean(id)),
-    ),
-  ];
-  if (!ids.length) return;
-  const people = await tx.$queryRaw<{ id: string }[]>`
-    SELECT u.id FROM teachers t JOIN users u ON u.id=t.user_id WHERE t.id=ANY(${ids}::uuid[]) AND u.is_active
-      AND NOT EXISTS(SELECT 1 FROM session_coverage_document_links link WHERE link.operation_id=${operationId}::uuid)`;
-  await sendNotice(
-    tx,
-    schema,
-    people.map(({ id }) => ({ id, origin: schema })),
-    {
+  if (!operationId || !records.length) return;
+  const rows = await tx.$queryRaw<{ id: string; documentId: string; recordId: number }[]>`
+    SELECT u.id,g.document_id AS "documentId",rec.id AS "recordId"
+    FROM (${coverageDocumentGroups(Prisma.sql`cv.operation_id=${operationId}::uuid`)}) g
+    JOIN session_coverages cv ON cv.id=g.id JOIN class_session_records rec ON rec.id=cv.record_id
+    JOIN teachers t ON t.id=rec.titular_teacher_id JOIN users u ON u.id=t.user_id
+    WHERE cv.kind='TEACHER' AND u.is_active AND rec.id=ANY(${records.map(r=>r.id)}::int[])
+      AND NOT EXISTS(SELECT 1 FROM session_coverage_document_links link WHERE link.operation_id=g.document_id)`;
+  for (const documentId of new Set(rows.map(row => row.documentId))) {
+    const group = rows.filter(row => row.documentId === documentId);
+    await sendNotice(tx, schema, [{ id: group[0].id, origin: schema }], {
       kind: 'part.replacement.document',
       title:
         status === 'AUTHORIZED'
           ? 'Reemplazo aprobado: falta adjuntar tu documento'
           : 'Te registraron un reemplazo: adjunta tu documento',
-      message: `${describeBlocks(records)}. Preséntalo en Solicitudes, en «Documentos pendientes de tus reemplazos».`,
-      dedupe: `coverage-document:${operationId}:${status}`,
+      message: `${describeBlocks(records.filter(record => group.some(row => row.recordId === record.id)))}. Preséntalo en Solicitudes, en «Documentos pendientes de tus reemplazos».`,
+      dedupe: `coverage-document:${documentId}:${status}`,
+    });
+  }
+}
+
+/** Coberturas creadas al aplicar una solicitud aprobada: el flujo de solicitudes ya avisa. */
+export async function isRequestCoverage(
+  tx: SessionTx,
+  operationId: string | null,
+) {
+  if (!operationId) return false;
+  const [row] = await tx.$queryRaw<{ found: boolean }[]>`
+    SELECT EXISTS(SELECT 1 FROM replacement_requests WHERE id=${operationId}::uuid) AS found`;
+  return Boolean(row?.found);
+}
+
+export type ReplacementTeacherEvent =
+  | 'PROPOSED'
+  | 'ASSIGNED'
+  | 'ASSIGNED_EMERGENCY'
+  | 'AUTHORIZED'
+  | 'REJECTED'
+  | 'REVOKED';
+
+const teacherNotice: Record<
+  ReplacementTeacherEvent,
+  { title: string; detail: string }
+> = {
+  PROPOSED: {
+    title: 'Te propusieron como reemplazante (pendiente de aprobación)',
+    detail: 'Cuando administración lo apruebe, la clase aparecerá en tu lista.',
+  },
+  ASSIGNED: { title: 'Te asignaron un reemplazo', detail: '' },
+  ASSIGNED_EMERGENCY: {
+    title: 'Te asignaron un reemplazo de emergencia',
+    detail: '',
+  },
+  AUTHORIZED: { title: 'Reemplazo aprobado', detail: '' },
+  REJECTED: {
+    title: 'Reemplazo rechazado',
+    detail: 'Ya no tienes que cubrir esta clase.',
+  },
+  REVOKED: {
+    title: 'Reemplazo revocado',
+    detail: 'Ya no tienes que cubrir esta clase.',
+  },
+};
+
+/** Texto del aviso al reemplazante: solo datos estructurados, nunca motivos. */
+export function replacementTeacherNotice(
+  records: CoverageDescription[],
+  event: ReplacementTeacherEvent,
+) {
+  const { title, detail } = teacherNotice[event];
+  return {
+    title,
+    message: `${describeCoverage(records)}.${detail ? ` ${detail}` : ''} Revisa “Mis clases por reemplazo”.`,
+  };
+}
+
+/** Creación (propuesta o asignación) por operación; resolución por cobertura. */
+export function replacementTeacherDedupe(
+  coverage: { id: number; operationId: string | null },
+  event: ReplacementTeacherEvent,
+) {
+  const creation =
+    event === 'PROPOSED' ||
+    event === 'ASSIGNED' ||
+    event === 'ASSIGNED_EMERGENCY';
+  return creation && coverage.operationId
+    ? `replacement-teacher:${coverage.operationId}:${event}`
+    : `replacement-teacher:coverage:${coverage.id}:${event}`;
+}
+
+/**
+ * Aviso al docente reemplazante de una cobertura del parte (H02).
+ * - Destinatario: solo el `user_id` activo del docente de la cobertura.
+ * - Las coberturas nacidas de una solicitud (`operation_id` = id de la solicitud) solo se avisan aquí
+ *   si se rechazan o revocan desde el parte: aprobación y cancelación las avisa el flujo de solicitudes.
+ * - Devuelve el número de avisos insertados (0 si ya existía o no hay destinatario).
+ */
+export async function notifyReplacementTeacher(
+  tx: SessionTx,
+  schema: string,
+  records: ClassSessionRecord[],
+  coverage: {
+    id: number;
+    kind?: string;
+    teacherId: string | null;
+    operationId: string | null;
+  },
+  event: ReplacementTeacherEvent,
+) {
+  if (!records.length || !coverage.teacherId) return 0;
+  if (coverage.kind !== undefined && coverage.kind !== 'TEACHER') return 0;
+  // El flujo de solicitudes avisa la aprobación y la cancelación; un rechazo o revocación hecho en el parte, no.
+  if (event !== 'REVOKED' && event !== 'REJECTED' && (await isRequestCoverage(tx, coverage.operationId))) return 0;
+  const people = await tx.$queryRaw<{ id: string }[]>`
+    SELECT u.id FROM teachers t JOIN users u ON u.id=t.user_id WHERE t.id=${coverage.teacherId}::uuid AND u.is_active`;
+  return sendNotice(
+    tx,
+    schema,
+    people.map(({ id }) => ({ id, origin: schema })),
+    {
+      kind: 'part.replacement.teacher',
+      ...replacementTeacherNotice(records, event),
+      dedupe: replacementTeacherDedupe(coverage, event),
+    },
+  );
+}
+
+export type DocumentPendingState = 'CLOSED' | 'ACTIVE_BLOCKS' | 'LINKED';
+
+/**
+ * Cierra «adjunta tu documento» del grupo cuando ya no hay nada que respaldar (H04):
+ * ningún bloque del mismo documento sigue PENDING/AUTHORIZED y no hay documento enlazado.
+ * - `CLOSED`: no queda documento por presentar (avisos resueltos y señalizados).
+ * - `ACTIVE_BLOCKS`: otros bloques siguen activos; el documento los debe respaldar.
+ * - `LINKED`: ya hay un documento presentado; no se toca ni su solicitud ni el aviso.
+ */
+export async function closeDocumentPending(
+  tx: SessionTx,
+  schema: string,
+  operationId: string | null,
+  documentId: string | undefined,
+): Promise<DocumentPendingState> {
+  if (!operationId || !documentId) return 'CLOSED';
+  const [state] = await tx.$queryRaw<{ active: boolean; linked: boolean }[]>`
+    SELECT EXISTS(SELECT 1 FROM (${coverageDocumentGroups(Prisma.sql`cv.operation_id=${operationId}::uuid`)}) g
+      JOIN session_coverages cv ON cv.id=g.id JOIN class_session_records rec ON rec.id=cv.record_id
+      WHERE g.document_id=${documentId}::uuid AND cv.status IN ('PENDING','AUTHORIZED') AND rec.deleted_at IS NULL) AS active,
+      EXISTS(SELECT 1 FROM session_coverage_document_links WHERE operation_id=${documentId}::uuid) AS linked`;
+  if (state?.linked) return 'LINKED';
+  if (state?.active) return 'ACTIVE_BLOCKS';
+  const keys = ['PENDING', 'AUTHORIZED'].map(
+    (status) => `${schema}:coverage-document:${documentId}:${status}`,
+  );
+  const closed = await tx.$queryRaw<{ id: string; origin: string }[]>`
+    UPDATE public.operation_notifications SET resolved_at=clock_timestamp()
+    WHERE process_schema=${schema} AND kind='part.replacement.document' AND dedupe_key=ANY(${keys}::text[]) AND resolved_at IS NULL
+    RETURNING recipient_id::text AS id,recipient_origin AS origin`;
+  await signalNotificationRecipients(tx, schema, closed);
+  return 'CLOSED';
+}
+
+/** Al resolverse una cobertura, su aviso de propuesta deja de estar pendiente para quienes debían decidir. */
+export async function closeCoverageProposals(tx: SessionTx, schema: string, coverageIds: number[]) {
+  if (!coverageIds.length) return;
+  const keys = coverageIds.map((id) => `${schema}:part-coverage:${id}:proposed:PENDING`);
+  const closed = await tx.$queryRaw<{ id: string; origin: string }[]>`
+    UPDATE public.operation_notifications SET resolved_at=clock_timestamp()
+    WHERE process_schema=${schema} AND kind='part.replacement.proposed' AND dedupe_key=ANY(${keys}::text[]) AND resolved_at IS NULL
+    RETURNING recipient_id::text AS id,recipient_origin AS origin`;
+  await signalNotificationRecipients(tx, schema, closed);
+}
+
+/** Rechazo o revocación de un bloque: aviso al titular, sin el motivo de administración (H04). */
+export async function notifyTitularResolution(
+  tx: SessionTx,
+  schema: string,
+  record: ClassSessionRecord,
+  coverage: { id: number; operationId: string | null },
+  status: 'REJECTED' | 'REVOKED',
+  document: DocumentPendingState,
+) {
+  if (!record.titularTeacherId) return 0;
+  if (await isRequestCoverage(tx, coverage.operationId)) return 0;
+  const people = await tx.$queryRaw<{ id: string }[]>`
+    SELECT u.id FROM teachers t JOIN users u ON u.id=t.user_id WHERE t.id=${record.titularTeacherId}::uuid AND u.is_active`;
+  const title =
+    status === 'REJECTED' ? 'Reemplazo rechazado' : 'Reemplazo revocado';
+  return sendNotice(
+    tx,
+    schema,
+    people.map(({ id }) => ({ id, origin: schema })),
+    {
+      kind: 'part.replacement.resolved',
+      title: `${title}: ${describeBlocks([record])}`,
+      message: {
+        CLOSED: 'Ya no necesitas adjuntar documento para este reemplazo.',
+        ACTIVE_BLOCKS:
+          'El documento sigue pendiente para los demás bloques del reemplazo.',
+        LINKED:
+          'Tu documento ya presentado sigue en Solicitudes; no necesitas hacer nada más aquí.',
+      }[document],
+      dedupe: `replacement-titular:coverage:${coverage.id}:${status}`,
     },
   );
 }

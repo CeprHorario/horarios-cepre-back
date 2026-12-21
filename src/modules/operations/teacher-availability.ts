@@ -91,6 +91,7 @@ export async function assertPartTeacherAvailable(
   tx: SessionTx,
   record: ClassSessionRecord,
   teacherId: string,
+  omitOtherScheduleDetails = true,
 ) {
   await tx.$queryRaw`SELECT id FROM teachers WHERE id=${teacherId}::uuid FOR UPDATE`;
   const minutes = (instant: Date) => {
@@ -135,6 +136,7 @@ export async function assertPartTeacherAvailable(
       start: hhmm(blocks[0].startMinute),
       end: hhmm(blocks[0].endMinute),
       advanced: Boolean(academic && academic !== date),
+      omitOtherScheduleDetails,
     }),
   );
 }

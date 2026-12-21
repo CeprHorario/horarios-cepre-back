@@ -39,8 +39,10 @@ suite('Adelanto de un día académico al domingo previo',()=>{
   await expect(run('monitor',()=>journal.weeklyPlanning(f.principals.monitor))).rejects.toMatchObject({status:403});
   await expect(run('supervisor',()=>journal.chooseWeekAdvance(f.principals.supervisor,{weekStart:'2026-11-23',weekday:3,expectedVersion:0}))).rejects.toMatchObject({status:403});
   await expect(choose(3,0)).rejects.toMatchObject({status:409});
+  const pending=await plan();expect(pending.next).toMatchObject({canChoose:false,blockedReason:'CURRENT_NOT_GENERATED'});expect(pending.next.days.every(d=>!d.canChoose&&d.reason==='CURRENT_NOT_GENERATED')).toBe(true);
   expect((await journal.materializeWeek(f.client(),f.schema)).created).toBe(18);
-  const info=await plan();expect(info.next).toMatchObject({from:'2026-11-23',sunday:'2026-11-22',canChoose:true,version:0});expect(info.next.cutoff).toBe('2026-11-22T20:00:00.000Z');expect(info.next.days).toHaveLength(6);
+  const info=await plan();expect(info.next).toMatchObject({from:'2026-11-23',sunday:'2026-11-22',canChoose:true,version:0,blockedReason:null,period:{startsOn:'2026-11-01',endsOn:'2026-12-31'}});
+  expect(info.next.days.map(d=>d.label)).toEqual(['Lunes','Martes','Miércoles','Jueves','Viernes','Sábado']);expect(info.next.days.some(d=>'reason' in d)).toBe(false);expect(info.next.cutoff).toBe('2026-11-22T20:00:00.000Z');expect(info.next.days).toHaveLength(6);
  });
  it('rechaza versiones obsoletas y semanas equivocadas',async()=>{
   await expect(choose(4,1)).rejects.toMatchObject({status:409});
@@ -62,21 +64,23 @@ suite('Adelanto de un día académico al domingo previo',()=>{
   await journal.ensureWeeklyGeneration(db,f.schema);
   await journal.materializeWeek(db,f.schema);
   const info=await plan();
-  expect(info.next.days.find(d=>d.weekday===5)).toMatchObject({cutoff:'2026-11-22T12:00:00.000Z',canChoose:false});
-  expect(info.next.days.find(d=>d.weekday===3)?.canChoose).toBe(true);
+  expect(info.next.days.find(d=>d.weekday===5)).toMatchObject({cutoff:'2026-11-22T12:00:00.000Z',canChoose:false,reason:'DEADLINE_PASSED'});
+  expect(info.next.days.find(d=>d.weekday===3)?.canChoose).toBe(true);expect(info.next.days.find(d=>d.weekday===3)).not.toHaveProperty('reason');expect(info.next.blockedReason).toBeNull();
   await expect(choose(5,0)).rejects.toThrow('una hora');
   await db.schedule.deleteMany({where:{hourSessionId:4}});
   await db.hourSession.delete({where:{id:4}});
  });
  it('el domingo antes del límite confirma y genera de inmediato, sin admitir cambios posteriores',async()=>{
   await clock.set(new Date('2026-11-22T19:59:59Z'),0);
-  expect((await choose(3,0)).next).toMatchObject({weekday:3,version:1,generated:true,canChoose:false});
+  expect((await choose(3,0)).next).toMatchObject({weekday:3,version:1,generated:true,canChoose:false,blockedReason:'ALREADY_GENERATED'});
   await expect(choose(4,1)).rejects.toMatchObject({status:409});
   const moved=await f.client().classSessionRecord.findMany({where:{academicDate:new Date('2026-11-25')},orderBy:{period:'asc'}});
   expect(moved).toHaveLength(3);expect(moved.every(r=>r.date.toISOString().slice(0,10)==='2026-11-22')).toBe(true);
   expect(moved[0].scheduledStart.toISOString()).toBe('2026-11-22T21:00:00.000Z');expect(moved[0].editOpensAt?.toISOString()).toBe('2026-11-22T20:55:00.000Z');expect(moved[0].editDeadline.toISOString()).toBe('2026-11-23T03:40:00.000Z');
   expect(await f.client().classSessionRecord.count({where:{date:new Date('2026-11-25')}})).toBe(0);
-  const notices=await f.pg.query<{total:number}>('SELECT count(*)::int total FROM public.operation_notifications WHERE process_schema=$1 AND kind=$2',[f.schema,'part.week.advance']);expect(notices.rows[0].total).toBe(4);
+  const notices=await f.pg.query<{message:string}>('SELECT message FROM public.operation_notifications WHERE process_schema=$1 AND kind=$2',[f.schema,'part.week.advance']);
+  expect(notices.rows).toHaveLength(4);
+  for(const {message} of notices.rows)expect(message).toContain('La jornada académica del 25/11/2026 se dicta el domingo 22/11/2026.');
  });
  it('no duplica partes; el monitor ve el domingo y edita solo durante su ejecución real',async()=>{
   const before=await f.client().classSessionRecord.findMany({orderBy:{id:'asc'}});await journal.ensureWeeklyGeneration(f.client(),f.schema);expect(await f.client().classSessionRecord.findMany({orderBy:{id:'asc'}})).toEqual(before);
@@ -141,6 +145,20 @@ suite('Adelanto de un día académico al domingo previo',()=>{
   await journal.ensureWeeklyGeneration(db,f.schema);
   expect((await plan()).next).toMatchObject({generated:true,weekday:5,canChoose:false});
   expect(await db.classSessionRecord.count({where:{date:new Date('2026-12-06'),academicDate:new Date('2026-12-11')}})).toBe(3);
+ });
+ it('explica por qué no hay días: fuera del periodo o generación deshabilitada, sin cambiar la elegibilidad',async()=>{
+  const db=f.client(),before=await db.sessionOperationalConfig.findUniqueOrThrow({where:{id:1}});
+  try{
+   await db.sessionOperationalConfig.update({where:{id:1},data:{endsOn:new Date('2026-12-08')}});
+   const cut=(await plan()).next;
+   expect(cut).toMatchObject({canChoose:false,period:{startsOn:'2026-11-01',endsOn:'2026-12-08'}});
+   expect(cut.days.length===0?cut.blockedReason:'OUT_OF_PERIOD').toBe('OUT_OF_PERIOD');
+   await db.sessionOperationalConfig.update({where:{id:1},data:{endsOn:new Date('2026-11-30')}});
+   const out=(await plan()).next;expect(out).toMatchObject({canChoose:false,blockedReason:'OUT_OF_PERIOD',days:[]});
+   await db.sessionOperationalConfig.update({where:{id:1},data:{enabled:false,endsOn:before.endsOn}});
+   const off=(await plan()).next;expect(off).toMatchObject({canChoose:false,blockedReason:'GENERATION_DISABLED'});
+   expect(off.days.every(d=>!d.canChoose&&d.reason==='GENERATION_DISABLED')).toBe(true);
+  }finally{await db.sessionOperationalConfig.update({where:{id:1},data:{enabled:before.enabled,startsOn:before.startsOn,endsOn:before.endsOn}});journal.forgetMaterialized(f.schema);}
  });
  it('el domingo conserva los partes si hay cruces y agrega nuevos bloques tras corregirlos',async()=>{
   const db=f.client();

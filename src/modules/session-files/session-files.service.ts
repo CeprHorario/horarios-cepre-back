@@ -108,7 +108,7 @@ export class SessionFilesService {
     } catch {
       await this.failUpload(client, actor, pending, reason);
       throw new ServiceUnavailableException(
-        'No se pudo guardar el archivo; vuelva a subirlo',
+        'No se pudo guardar el archivo; vuelve a subirlo',
       );
     }
     try {
@@ -213,7 +213,7 @@ export class SessionFilesService {
       async (tx, _record, actor) => {
         if (_record.deletedAt)
           throw new ForbiddenException(
-            'Restaure el parte antes de corregir sus capturas',
+            'Restaura el parte antes de corregir sus capturas',
           );
         const file = await tx.file.findFirst({
           where: {
@@ -235,7 +235,7 @@ export class SessionFilesService {
             uploader.schema !== actor.schema)
         )
           throw new ForbiddenException(
-            'Solo puede asociar sus propias subidas',
+            'Solo puedes asociar tus propias subidas',
           );
         const at = await this.records.now(tx);
         return slot === 'initial'
@@ -272,7 +272,7 @@ export class SessionFilesService {
       (_tx, record) => {
         if (record.deletedAt)
           throw new ForbiddenException(
-            'Restaure el parte antes de corregir sus capturas',
+            'Restaura el parte antes de corregir sus capturas',
           );
         return Promise.resolve(
           slot === 'initial'
@@ -298,7 +298,7 @@ export class SessionFilesService {
       refs.length > 32 ||
       new Set(refs.map((r) => `${r.recordId}:${r.slot}`)).size !== refs.length
     )
-      throw new BadRequestException('Seleccione hasta 32 capturas distintas');
+      throw new BadRequestException('Selecciona hasta 32 capturas distintas');
     const { client, actor } = await this.records.context(principal);
     const authorized = await this.records.transaction(
       client,
@@ -420,7 +420,7 @@ export class SessionFilesService {
   ) {
     if (this.thumbnailWork >= 2)
       throw new ServiceUnavailableException(
-        'Miniaturas ocupadas; reintente el lote',
+        'Miniaturas ocupadas; reintenta el lote',
       );
     this.thumbnailWork++;
     try {

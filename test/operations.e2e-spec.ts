@@ -179,6 +179,14 @@ suite('Solicitudes: aprobaciÃ³n, reservas y excepciones diarias', () => {
   const evidence = () => [
     { buffer: Buffer.from('mock'), size: 4 } as Express.Multer.File,
   ];
+  it('revalida un candidato por ID sin depender de la búsqueda ni de la página', async () => {
+    const principal = fixture.principals.monitor;
+    const exact = { date, kind: 'NORMAL' as const, classId: fixture.classId, hours: '1', page: 2, search: 'sin coincidencias' };
+    expect(await service.candidates(principal, { ...exact, candidateId: candidate2 }))
+      .toMatchObject({ total: 1, page: 1, data: [{ id: candidate2 }] });
+    expect(await service.candidates(principal, { ...exact, candidateId: principal.userId }))
+      .toMatchObject({ total: 0, page: 1, data: [] });
+  });
   it('no asigna al solicitar, deduplica y evita reutilizar la operaciÃ³n con otro contenido', async () => {
     const dto = draft(fixture.principals.otherMonitor.userId);
     const request = await service.create(

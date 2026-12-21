@@ -57,7 +57,7 @@ suite('Cierre funcional de Partes: avisos, tiempo, sustituciones y señales',()=
     expect(notices.pending).toBe(3);
     expect((notices.data as {kind:string;obsolete:boolean}[]).find(notice=>notice.kind==='part.pending.start.reminder')?.obsolete).toBe(true);
   });
-  it('propuesta pendiente dirige resumen a elegibles y coordinación correcta; reintento no duplica',async()=>{
+  it('propuesta pendiente avisa al reemplazante elegido y coordinación correcta; reintento no duplica',async()=>{
     await clock.set(new Date('2026-11-03T13:10Z'),0);
     const record=await fresh(), operationId=randomUUID();
     const dto={expectedVersion:record.version,classState:'RN',replacementEmail:'candidate-completion@test.invalid',operationId};
@@ -66,7 +66,10 @@ suite('Cierre funcional de Partes: avisos, tiempo, sustituciones y señales',()=
     expect(saved.version).toBe(repeated.version); expect(saved.effectiveTeacherId).toBe(candidateId); expect(saved.teachingStatus).toBe('UNCONFIRMED');
     const candidate=await fixture.client().teacher.findUniqueOrThrow({where:{id:candidateId}});
     const recipients=await fixture.pg.query<{recipient_id:string;message:string}>(`SELECT recipient_id,message FROM public.operation_notifications WHERE process_schema=$1 AND dedupe_key LIKE $2`,[fixture.schema,`${fixture.schema}:part-coverage:%:proposed:%`]);
-    expect(recipients.rows.map(row=>row.recipient_id)).toEqual(expect.arrayContaining([candidate.userId,fixture.principals.coordinator.userId]));
+    expect(recipients.rows.map(row=>row.recipient_id)).toContain(fixture.principals.coordinator.userId);
+    expect(recipients.rows.map(row=>row.recipient_id)).not.toContain(candidate.userId);
+    const directed=await fixture.pg.query<{recipient_id:string;title:string}>(`SELECT recipient_id,title FROM public.operation_notifications WHERE process_schema=$1 AND dedupe_key=$2`,[fixture.schema,`${fixture.schema}:replacement-teacher:${operationId}:PROPOSED`]);
+    expect(directed.rows).toEqual([{recipient_id:candidate.userId,title:'Te propusieron como reemplazante (pendiente de aprobación)'}]);
     const other=await fixture.client().user.findUniqueOrThrow({where:{email:'other-course-coordination@test.invalid'}});
     expect(recipients.rows.some(row=>row.recipient_id===other.id)).toBe(false);
     expect(recipients.rows.some(row=>/captura|DNI|contraseña|monitor@/i.test(row.message))).toBe(false);

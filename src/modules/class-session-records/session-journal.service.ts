@@ -1,6 +1,7 @@
-import { plusDays, operationalMonday, advanceWindow, findWeekPlan, executionDateFor, assertAdvanceNoConflicts } from './session-week';
+import { plusDays, operationalMonday, advanceWindow, findWeekPlan, executionDateFor, assertAdvanceNoConflicts, explainPlanning } from './session-week';
 import { signalNotificationRecipients } from '../operations/notification-signal';
 import { applyApprovedReplacements } from '../operations/apply-approved-replacements';
+import { coverageDocumentGroup, lockCoverageDocument } from '../operations/coverage-work';
 import { assertPartTeacherAvailable } from '../operations/teacher-availability';
 import { createHash } from 'node:crypto';
 import {
@@ -14,14 +15,20 @@ import {
   Prisma,
   PrismaClient,
   type ClassSessionRecord,
+  type SessionCoverage,
 } from '../../generated/prisma/client';
 import { Role } from '@modules/auth/decorators/authorization.decorator';
 import { ClassSessionRecordsService } from './class-session-records.service';
 import {
   absenceNote,
+  closeDocumentPending,
   describeBlocks,
+  describeCoverage,
+  limaDate as displayDate,
   noteRevokedAbsence,
   notifyDocumentPending,
+  notifyReplacementTeacher,
+  notifyTitularResolution,
   openTitularAbsence,
   sendNotice,
 } from './replacement-followup';
@@ -245,10 +252,10 @@ export class SessionJournalService {
   private async planningInTx(tx: SessionTx) {
     const now=await this.records.now(tx), current=await this.planningMonday(tx,now), next=plusDays(current,7);
     const [present,future,window]=await Promise.all([findWeekPlan(tx,current),findWeekPlan(tx,next),advanceWindow(tx,next,now)]);
-    const days=window.days.map(day=>({...day,canChoose:day.canChoose && !!present?.generated_at && !future?.generated_at}));
+    const {days,canChoose,blockedReason}=explainPlanning(window,{currentGenerated:!!present?.generated_at,nextGenerated:!!future?.generated_at,now});
     return {
       current:{from:current,to:plusDays(current,5),generated:Boolean(present?.generated_at),advancedWeekday:present?.advanced_weekday??null,sunday:plusDays(current,-1)},
-      next:{from:next,to:plusDays(next,5),sunday:window.sunday,cutoff:window.cutoff,weekday:future?.advanced_weekday??null,version:future?.version??0,generated:Boolean(future?.generated_at),canChoose:days.some(day=>day.canChoose),days},
+      next:{from:next,to:plusDays(next,5),sunday:window.sunday,cutoff:window.cutoff,weekday:future?.advanced_weekday??null,version:future?.version??0,generated:Boolean(future?.generated_at),canChoose,blockedReason,period:window.period,days},
       serverNow:now.toISOString(),
     };
   }
@@ -279,9 +286,11 @@ export class SessionJournalService {
       }
       const [saved]=await tx.$queryRaw<{version:number}[]>`INSERT INTO session_week_plans(week_start,advanced_weekday,updated_by) VALUES(${new Date(info.next.from)}::date,${dto.weekday}::smallint,${JSON.stringify(actor)}::jsonb) ON CONFLICT(week_start) DO UPDATE SET advanced_weekday=EXCLUDED.advanced_weekday,version=session_week_plans.version+1,updated_by=EXCLUDED.updated_by,updated_at=clock_timestamp() RETURNING version`;
       await tx.$executeRaw`INSERT INTO session_week_plan_events(week_start,actor,before_value,after_value) VALUES(${new Date(info.next.from)}::date,${JSON.stringify(actor)}::jsonb,${old?JSON.stringify(old):null}::jsonb,${JSON.stringify({weekday:dto.weekday,version:saved.version})}::jsonb)`;
+      const started=performance.now();
       const result=await this.materializeWeekInTx(tx,schema,actor,info.next.from,new Date(info.serverNow));
       if(!result.days.some(day=>day.date===selected.academicDate && day.created>0))throw new ConflictException('No se pudieron generar los partes del día elegido. Actualiza la planificación.');
-      return this.planningInTx(tx);
+      Logger.debug(`Adelanto de ${info.next.from} en ${schema}: ${result.created} partes en ${Math.round(performance.now()-started)} ms`,SessionJournalService.name);
+      return { ...await this.planningInTx(tx), created: result.created };
     },60000).finally(()=>this.forgetMaterialized(schema));
   }
 
@@ -308,11 +317,16 @@ export class SessionJournalService {
       if(plan?.generated_at)return {from,to,created:0,alreadyGenerated:true,days};
       if(!config.enabled||!config.startsOn||!config.endsOn||new Date(to)<config.startsOn||new Date(from)>config.endsOn)return {from,to,created:0,alreadyGenerated:false,days};
       if(plan?.advanced_weekday&&plusDays(from,-1)>=today)await assertAdvanceNoConflicts(tx,plusDays(from,plan.advanced_weekday-1),plusDays(from,-1));
+      // H30: medición por día (una sola línea de depuración por semana generada).
+      const started=performance.now(),timings:string[]=[];
       for(let i=0;i<6;i++){
         const date=plusDays(from,i),executionDate=plan?.advanced_weekday===i+1?plusDays(from,-1):date;
         if(executionDate<today){days.push({date,executionDate,created:0});continue;}
+        const dayStarted=performance.now();
         const result=await this.materializeDateInTx(tx,date,actor,executionDate);days.push({date,executionDate,created:result.created});
+        timings.push(`${date}:${result.created} partes/${Math.round(performance.now()-dayStarted)} ms`);
       }
+      Logger.debug(`Semana ${from} en ${schema}: ${timings.join(', ') || 'sin días por generar'}; total ${Math.round(performance.now()-started)} ms`,SessionJournalService.name);
       await tx.$executeRaw`INSERT INTO session_week_plans(week_start,generated_at,updated_by) VALUES(${new Date(from)}::date,${now},${JSON.stringify(actor)}::jsonb) ON CONFLICT(week_start) DO UPDATE SET generated_at=EXCLUDED.generated_at,updated_at=clock_timestamp()`;
       await tx.$executeRaw`INSERT INTO session_week_plan_events(week_start,actor,after_value) VALUES(${new Date(from)}::date,${JSON.stringify(actor)}::jsonb,${JSON.stringify({action:'GENERATED',days})}::jsonb)`;
       if(plan?.advanced_weekday&&plusDays(from,-1)>=today)await this.notifyWeekAdvance(tx,schema,from,plan.advanced_weekday);
@@ -328,7 +342,7 @@ export class SessionJournalService {
     const admins=await this.records.prisma.getClientForSchema('core_schema').user.findMany({where:{role:String(Role.ADMIN),isActive:true},select:{id:true}});
     const people=await tx.$queryRaw<{id:string;origin:string}[]>`SELECT DISTINCT u.id,${schema} AS origin FROM class_session_records r LEFT JOIN teachers t ON t.id=r.titular_teacher_id LEFT JOIN supervisors s ON s.id=r.supervisor_id JOIN users u ON u.id IN (t.user_id,s.user_id,r.monitor_account_id) WHERE r.academic_date=${new Date(academic)}::date AND u.is_active`;
     const recipients=[...admins.map(a=>({id:a.id,origin:'core_schema'})),...people];if(!recipients.length)return;
-    await tx.$executeRaw`INSERT INTO public.operation_notifications(recipient_id,recipient_origin,process_schema,kind,title,message,dedupe_key) SELECT x.id::uuid,x.origin,${schema},'part.week.advance','Jornada adelantada',${'La jornada académica del '+academic+' se dicta el domingo '+execution+'. Se conservan cursos y horas; la edición corresponde al domingo.'},${schema+':advance:'+monday} FROM jsonb_to_recordset(${JSON.stringify(recipients)}::jsonb) x(id text,origin text) ON CONFLICT DO NOTHING`;
+    await tx.$executeRaw`INSERT INTO public.operation_notifications(recipient_id,recipient_origin,process_schema,kind,title,message,dedupe_key) SELECT x.id::uuid,x.origin,${schema},'part.week.advance','Jornada adelantada',${`La jornada académica del ${displayDate(academic)} se dicta el domingo ${displayDate(execution)}. Se conservan cursos y horas; la edición corresponde al domingo.`},${schema+':advance:'+monday} FROM jsonb_to_recordset(${JSON.stringify(recipients)}::jsonb) x(id text,origin text) ON CONFLICT DO NOTHING`;
     await signalNotificationRecipients(tx,schema,recipients);
   }
 
@@ -417,7 +431,7 @@ export class SessionJournalService {
       const lastBlockEnd = shiftEnds.get(s.clas.shiftId);
       if (!s.clas.shift.endTime || !lastBlockEnd)
         throw new BadRequestException(
-          'Configure fin del turno antes de materializar',
+          'Configura el fin del turno antes de generar los partes',
         );
       const shiftEnd = academicInstant(executionDate, lastBlockEnd);
       const data: Prisma.ClassSessionRecordCreateManyInput = {
@@ -649,7 +663,7 @@ export class SessionJournalService {
           const work=await tx.classSessionRecord.findMany({where:{id:{in:targets.map(t=>t.recordId)}},orderBy:{period:'asc'}});
           if(work.some((r,i)=>r.classId!==work[0].classId||r.shiftId!==work[0].shiftId||+r.date!==+work[0].date||(dto.kind==='TEACHER'&&r.courseId!==work[0].courseId)||(i>0&&r.period!==work[i-1].period+1)))throw new BadRequestException('Selecciona solo bloques consecutivos de la misma clase');
         }
-        const result: unknown[] = [];
+        const result: SessionCoverage[] = [];
         const covered: ClassSessionRecord[] = [];
         let replacementName = '';
         // Global order prevents deadlocks for overlapping bulk operations.
@@ -693,14 +707,14 @@ export class SessionJournalService {
           });
           if (active)
             throw new ConflictException(
-              'Existe cobertura activa; resuélvala o revóquela',
+              'Ya hay una cobertura activa: resuélvela o revócala antes de registrar otra',
             );
           // Cross-room conflicts serialize on the registered replacement person.
           if (dto.kind === 'TEACHER')
             await tx.$queryRaw`SELECT id FROM teachers WHERE id=${dto.personId}::uuid FOR UPDATE`;
           else
             await tx.$queryRaw`SELECT id FROM monitors WHERE id=${dto.personId}::uuid FOR UPDATE`;
-          await this.coverageConflict(
+          await SessionJournalService.coverageConflict(
             tx,
             r.id,
             r.scheduledStart,
@@ -776,6 +790,15 @@ export class SessionJournalService {
               replacementName,
               dto.reason,
               operationId,
+              true,
+            );
+          else
+            await this.notifyMonitorsAssigned(
+              tx,
+              actor,
+              covered,
+              replacementName,
+              operationId,
             );
           await notifyDocumentPending(
             tx,
@@ -783,6 +806,13 @@ export class SessionJournalService {
             covered,
             operationId,
             'AUTHORIZED',
+          );
+          await notifyReplacementTeacher(
+            tx,
+            actor.schema,
+            covered,
+            result[0],
+            dto.mode === 'EMERGENCY' ? 'ASSIGNED_EMERGENCY' : 'ASSIGNED',
           );
         }
         return { operationId, data: result };
@@ -799,8 +829,11 @@ export class SessionJournalService {
     replacementName: string,
     reason: string,
     operationId: string | null,
+    notifyMonitor: boolean | string,
   ) {
     const now = await this.records.now(tx);
+    const skip = new Set<string>();
+    if (typeof notifyMonitor === 'string') skip.add(notifyMonitor);
     // En la práctica hay un titular; si los bloques tienen varios, cada uno responde por los suyos.
     for (const titular of new Set(covered.map((r) => r.titularTeacherId))) {
       const records = covered.filter((r) => r.titularTeacherId === titular);
@@ -821,23 +854,84 @@ export class SessionJournalService {
         if (supervisor?.users.isActive)
           recipients.push({ id: supervisor.userId, origin: actor.schema });
       }
+      const dedupe = `part-emergency:${operationId ?? records[0].id}:${records[0].id}`;
+      const notActor = (r: { id: string; origin: string }) =>
+        r.id !== actor.id || r.origin !== actor.origin;
+      await sendNotice(tx, actor.schema, recipients.filter(notActor), {
+        kind: 'part.emergency.registered',
+        title: 'Reemplazo de emergencia registrado',
+        message: `${describeBlocks(records)}. Cubre ${replacementName}. ${absenceNote(result)}`,
+        dedupe,
+      });
+      for (const recipient of recipients)
+        if (recipient.origin === actor.schema) skip.add(recipient.id);
+    }
+    // La incidencia se separa por titular; el aviso al monitor reúne los bloques de su aula.
+    if (notifyMonitor !== false)
+      await this.notifyMonitors(
+        tx,
+        actor,
+        covered,
+        skip,
+        (blocks, records) => ({
+          kind: 'part.emergency.registered',
+          title: 'Reemplazo de emergencia registrado',
+          message: `${actor.role === Role.ADMIN ? 'Administración' : 'Supervisión'} registró el reemplazo de emergencia: cubre ${replacementName}. ${blocks}.`,
+          dedupe: `part-emergency:${operationId ?? records[0].id}:monitor:${records[0].classId}`,
+        }),
+      );
+  }
+
+  /** H10: RN registrado por administración desde cover(): aviso al monitor de cada salón. */
+  private async notifyMonitorsAssigned(
+    tx: SessionTx,
+    actor: SessionActor,
+    covered: ClassSessionRecord[],
+    replacementName: string,
+    operationId: string,
+  ) {
+    await this.notifyMonitors(tx, actor, covered, new Set(), (blocks, records) => ({
+      kind: 'part.replacement.assigned',
+      title: 'Reemplazo registrado',
+      message: `Administración registró un reemplazo: cubre ${replacementName}. ${blocks}.`,
+      dedupe: `part-replacement:${operationId}:${records[0].classId}`,
+    }));
+  }
+
+  /** Un aviso por monitor y salón; nunca al actor ni a quien ya recibió el aviso del mismo evento. */
+  private async notifyMonitors(
+    tx: SessionTx,
+    actor: SessionActor,
+    covered: ClassSessionRecord[],
+    skip: Set<string>,
+    notice: (
+      blocks: string,
+      records: ClassSessionRecord[],
+    ) => { kind: string; title: string; message: string; dedupe: string },
+  ) {
+    const groups = new Map<string, ClassSessionRecord[]>();
+    for (const r of [...covered].sort((a, b) => a.id - b.id)) {
+      if (!r.monitorAccountId || (actor.origin === actor.schema && r.monitorAccountId === actor.id) || skip.has(r.monitorAccountId)) continue;
+      const key = `${r.monitorAccountId}|${r.classId}`;
+      groups.set(key, [...(groups.get(key) ?? []), r]);
+    }
+    for (const records of groups.values()) {
+      const monitorId = records[0].monitorAccountId!;
+      const account = await tx.user.findUnique({
+        where: { id: monitorId },
+        select: { isActive: true },
+      });
+      if (!account?.isActive) continue;
       await sendNotice(
         tx,
         actor.schema,
-        recipients.filter(
-          (r) => r.id !== actor.id || r.origin !== actor.origin,
-        ),
-        {
-          kind: 'part.emergency.registered',
-          title: 'Reemplazo de emergencia registrado',
-          message: `${describeBlocks(records)}. Cubre ${replacementName}. ${absenceNote(result)}`,
-          dedupe: `part-emergency:${operationId ?? records[0].id}:${records[0].id}`,
-        },
+        [{ id: monitorId, origin: actor.schema }],
+        notice(describeCoverage(records), records),
       );
     }
   }
 
-  async coverageConflict(
+  static async coverageConflict(
     tx: SessionTx,
     recordId: number,
     start: Date,
@@ -912,6 +1006,9 @@ export class SessionJournalService {
       const found = await tx.sessionCoverage.findUniqueOrThrow({
         where: { id },
       });
+      const documentId = found.operationId
+        ? await coverageDocumentGroup(tx, found.operationId, found.id) : undefined;
+      if (documentId) await lockCoverageDocument(tx, actor.schema, documentId);
       await this.records.lock(tx, found.recordId);
       const r = await this.records.authorizeRecord(tx, actor, found.recordId);
       this.records.version(r, dto.expectedVersion);
@@ -934,7 +1031,7 @@ export class SessionJournalService {
           await assertPartTeacherAvailable(tx, r, coverage.teacherId!);
         else
           await tx.$queryRaw`SELECT id FROM monitors WHERE id=${coverage.monitorId}::uuid FOR UPDATE`;
-        await this.coverageConflict(
+        await SessionJournalService.coverageConflict(
           tx,
           r.id,
           r.scheduledStart,
@@ -1012,6 +1109,8 @@ export class SessionJournalService {
               person.name || person.email || 'Reemplazante',
               coverage.reason ?? dto.reason,
               coverage.operationId,
+              // Quien lo propuso ya recibe «Reemplazo autorizado» (notifyCoverage).
+              (coverage.requestedBy as SessionActor | null)?.id ?? true,
             );
           await notifyDocumentPending(
             tx,
@@ -1020,12 +1119,36 @@ export class SessionJournalService {
             coverage.operationId,
             'AUTHORIZED',
           );
-        } else if (
-          dto.status === 'REVOKED' &&
-          coverage.mode === 'EMERGENCY' &&
-          r.titularTeacherId
-        )
-          await noteRevokedAbsence(tx, actor, r, dto.reason);
+        } else {
+          if (
+            dto.status === 'REVOKED' &&
+            coverage.mode === 'EMERGENCY' &&
+            r.titularTeacherId
+          )
+            await noteRevokedAbsence(tx, actor, r, dto.reason);
+          // H04: el documento solo se cierra si ya no respalda ningún bloque del grupo.
+          const closed = await closeDocumentPending(
+            tx,
+            actor.schema,
+            coverage.operationId,
+            documentId,
+          );
+          await notifyTitularResolution(
+            tx,
+            actor.schema,
+            r,
+            coverage,
+            dto.status as 'REJECTED' | 'REVOKED',
+            closed,
+          );
+        }
+        await notifyReplacementTeacher(
+          tx,
+          actor.schema,
+          [r],
+          coverage,
+          dto.status as 'AUTHORIZED' | 'REJECTED' | 'REVOKED',
+        );
       }
       return updated;
     });
@@ -1057,8 +1180,11 @@ export class SessionJournalService {
         throw new BadRequestException(
           'La habilitación requiere la cuenta monitor o un supervisor activo del recurso',
         );
+      // Sin vigencia máxima: la política solo exige un vencimiento futuro.
       if (new Date(dto.expiresAt) <= (await this.records.now(tx)))
-        throw new BadRequestException('Vencimiento inválido');
+        throw new BadRequestException(
+          'El vencimiento debe ser posterior a la hora actual (hora de Lima)',
+        );
       const grant = await tx.sessionEditGrant.create({
         data: {
           recordId: id,
@@ -1123,11 +1249,15 @@ export class SessionJournalService {
         'La revisión corresponde al supervisor titular',
       );
     if (dto.confirmed !== true)
-      throw new BadRequestException('Confirme explícitamente la revisión');
+      throw new BadRequestException('Confirma explícitamente la revisión');
     return this.records.transaction(client, actor.schema, async (tx) => {
       await this.records.lock(tx, id);
       const r = await this.records.authorizeRecord(tx, actor, id);
       this.records.version(r, dto.expectedVersion);
+      if (dto.result === 'OBSERVED' && (dto.comments?.trim().length ?? 0) < 10)
+        throw new BadRequestException(
+          'Escribe un comentario de al menos 10 caracteres para marcar el parte como observado',
+        );
       const files = await tx.file.findMany({
         where: {
           id: {
@@ -1164,8 +1294,35 @@ export class SessionJournalService {
         review,
         dto.reason,
       );
+      if (review.result === 'OBSERVED') await this.notifyObserved(tx, actor, r, review.id);
       return review;
     });
+  }
+
+  /** H09: solo el monitor del parte, sin el comentario (lo lee en «Revisiones por versión»). */
+  private async notifyObserved(
+    tx: SessionTx,
+    actor: SessionActor,
+    r: ClassSessionRecord,
+    reviewId: string | number,
+  ) {
+    if (!r.monitorAccountId || r.monitorAccountId === actor.id) return;
+    const monitor = await tx.user.findUnique({
+      where: { id: r.monitorAccountId },
+      select: { isActive: true },
+    });
+    if (!monitor?.isActive) return;
+    await sendNotice(
+      tx,
+      actor.schema,
+      [{ id: r.monitorAccountId, origin: actor.schema }],
+      {
+        kind: 'part.review.observed',
+        title: 'Supervisión observó el parte',
+        message: `Supervisión observó el parte de ${describeBlocks([r])}. Revisa el comentario en «Revisiones por versión».`,
+        dedupe: `review:${reviewId}`,
+      },
+    );
   }
 
   async configuration(principal: SessionPrincipal, dto?: OperationalConfigDto) {
@@ -1193,12 +1350,13 @@ export class SessionJournalService {
           : dto.endsOn
             ? new Date(dto.endsOn)
             : null;
-      if (
-        (starts && ends && ends < starts) ||
-        (dto.enabled && (!starts || !ends))
-      )
+      if (dto.enabled && (!starts || !ends))
         throw new BadRequestException(
-          'Configure un intervalo operativo válido',
+          'Para habilitar la generación indica la fecha de inicio y la de fin',
+        );
+      if (starts && ends && ends < starts)
+        throw new BadRequestException(
+          'La fecha de fin debe ser igual o posterior a la fecha de inicio',
         );
       if (old.version !== dto.expectedVersion)
         throw new ConflictException('Configuración desactualizada');

@@ -23,6 +23,8 @@ export interface UnavailableContext {
   end: string;
   /** Fecha académica distinta de la ejecución (jornada adelantada al domingo). */
   advanced: boolean;
+  /** Desde un parte ajeno al horario del candidato solo se comunica la causa. */
+  omitOtherScheduleDetails?: boolean;
 }
 
 const DAY_LABELS = [
@@ -62,12 +64,12 @@ export function explainTeacherUnavailable(
   if (!diagnosis.covered)
     reasons.push(
       diagnosis.ranges
-        ? `no tiene disponibilidad que cubra ${context.start}–${context.end} ${day}; registró ${diagnosis.ranges}`
+        ? `no tiene disponibilidad que cubra ${context.start}–${context.end} ${day}${context.omitOtherScheduleDetails ? '' : `; registró ${diagnosis.ranges}`}`
         : `no registró disponibilidad ${day}`,
     );
   if (diagnosis.busySchedule)
     reasons.push(
-      `tiene clase de ${context.start} a ${context.end} ${day}${diagnosis.conflictClasses ? ` en ${diagnosis.conflictClasses}` : ''}`,
+      `tiene clase de ${context.start} a ${context.end} ${day}${diagnosis.conflictClasses && !context.omitOtherScheduleDetails ? ` en ${diagnosis.conflictClasses}` : ''}`,
     );
   if (diagnosis.busyCoverage || diagnosis.busyPart || diagnosis.busyRequest)
     reasons.push('ya cubre otro bloque que se cruza con este horario');

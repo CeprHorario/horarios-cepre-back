@@ -14,11 +14,14 @@ export function enforceBlockTimes(record:ClassSessionRecord,start:Date|null,end:
 export function timingResult(record:ClassSessionRecord,data:Prisma.ClassSessionRecordUncheckedUpdateInput,start:Date|null,now:Date,actor:SessionActor) {
   const policy=record.timingPolicy as Prisma.JsonObject;
   const tolerance=policy.latenessToleranceMinutes;
-  if(typeof tolerance!=='number')return;
   const state=typeof data.classState==='string'?data.classState:record.classState;
-  const late=start?+start>+record.scheduledStart+tolerance*60000:+now>+record.scheduledStart+tolerance*60000;
-  if(state==='SD'||state==='RE')return;
+  // Un estado distinto de T no conserva la marca automática residual, aunque no haya hora real.
+  const clearResidual=()=>{if(state!=='T'&&policy.automaticLateness===true)data.timingPolicy={...policy,automaticLateness:false};};
+  if(typeof tolerance!=='number'||state==='SD'||state==='RE'){clearResidual();return;}
+  // La tardanza automática solo se infiere con hora real de inicio (docs: «Guardar no infiere tardanza»).
+  const late=!!start&&+start>+record.scheduledStart+tolerance*60000;
   if(state==='RN'){
+    clearResidual();
     if(!start)return;
     const old=Array.isArray(data.structuredObservations)?data.structuredObservations:Array.isArray(record.structuredObservations)?record.structuredObservations:[];
     const notes=old.filter(note=>!(note&&typeof note==='object'&&!Array.isArray(note)&&note.source==='AUTO_REPLACEMENT_LATENESS'));
@@ -32,4 +35,5 @@ export function timingResult(record:ClassSessionRecord,data:Prisma.ClassSessionR
     data.structuredObservations=notes as Prisma.InputJsonValue;
   }else if(late){data.classState='T';data.timingPolicy={...policy,automaticLateness:true} as Prisma.InputJsonValue;}
   else if(start&&policy.automaticLateness===true){data.classState='N';data.timingPolicy={...policy,automaticLateness:false} as Prisma.InputJsonValue;}
+  else clearResidual();
 }

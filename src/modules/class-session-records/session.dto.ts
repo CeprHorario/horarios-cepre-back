@@ -240,7 +240,10 @@ export class ReviewDto extends VersionDto {
   @ApiProperty({ enum: ['CONFORMING', 'OBSERVED'] })
   @IsIn(['CONFORMING', 'OBSERVED'])
   result: string;
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({
+    description:
+      'Obligatorio con OBSERVED: al menos 10 caracteres sin contar espacios de los extremos',
+  })
   @IsOptional()
   @IsString()
   @MaxLength(10000)
@@ -261,7 +264,7 @@ export class OperationalConfigDto extends ReasonDto {
   @ApiPropertyOptional({ nullable: true })
   @IsOptional()
   @Matches(/^\d{4}-\d{2}-\d{2}$/)
-  @IsDateString()
+  @IsDateString({ strict: true })
   endsOn?: string | null;
   @ApiPropertyOptional({ nullable: true })
   @IsOptional()

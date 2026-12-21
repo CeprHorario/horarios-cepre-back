@@ -1,4 +1,4 @@
-import { coverageWork } from './coverage-work';
+import { coverageDocumentGroups, coverageWork, lockCoverageDocument } from './coverage-work';
 import { describeEvidence } from './request-evidence';
 import type { LetterData } from './request-letter';
 import { requestPeople } from './request-person';
@@ -7,7 +7,7 @@ import { availabilityWeekday, findWeekPlan, operationalMonday, weekDays } from '
 import { getCoordinatorCourseId } from '../auth/utils/coordinator-role';
 import { signalNotificationRecipients } from './notification-signal';
 import { applyApprovedReplacements } from './apply-approved-replacements';
-import { teacherAvailabilitySql } from './teacher-availability';
+import { assertPartTeacherAvailable, teacherAvailabilitySql } from './teacher-availability';
 import { isDeepStrictEqual } from 'node:util';
 import {
   BadRequestException,
@@ -28,7 +28,8 @@ import {
   SessionTx,
 } from '../class-session-records/session.types';
 import { ClassSessionRecordsService } from '../class-session-records/class-session-records.service';
-import { academicInstant } from '../class-session-records/session-journal.service';
+import { closeCoverageProposals, limaDate, notifyReplacementTeacher } from '../class-session-records/replacement-followup';
+import { academicInstant, SessionJournalService } from '../class-session-records/session-journal.service';
 import { OperationsContext } from './operations-context.service';
 import { RequestDocuments } from './request-document.service';
 import {
@@ -240,7 +241,7 @@ export class OperationsService implements OnModuleInit, OnModuleDestroy {
     q: RequestContextDto,
     hours?: number[],
   ): Promise<Work> {
-    if(q.coverageOperationId)return coverageWork(tx,ctx,q,hours);
+    if(q.coverageOperationId)return coverageWork(tx,ctx.user.id,q,hours);
     const process = (
       await tx.$queryRaw<
         { started: Date; finished: Date }[]
@@ -446,16 +447,28 @@ export class OperationsService implements OnModuleInit, OnModuleDestroy {
   }
   async pendingDocuments(principal:SessionPrincipal){
     const ctx=await this.contexts.get(principal);
-    return this.tx(ctx,tx=>tx.$queryRaw`SELECT cv.operation_id AS "operationId",rec.date,min(rec.class_id::text) AS "classId",min(cl.name) AS classroom,cv.kind,cv.mode,array_agg(rec.hour_session_id ORDER BY rec.period) AS hours,
-      min(COALESCE(ct.user_id,cm.user_id)::text) AS "replacementUserId"
-      FROM session_coverages cv JOIN class_session_records rec ON rec.id=cv.record_id JOIN classes cl ON cl.id=rec.class_id
+    return this.tx(ctx,tx=>tx.$queryRaw<{
+      operationId:string;date:Date;classId:string;classroom:string;kind:string;mode:string;
+      hours:number[];replacementUserId:string;fullCoverage:boolean;
+    }[]>`WITH document_groups AS (${coverageDocumentGroups()}), pending AS (
+      SELECT g.document_id AS "operationId",rec.date,rec.class_id AS "classId",min(cl.name) AS classroom,cv.kind,cv.mode,array_agg(rec.hour_session_id ORDER BY rec.period) AS hours,
+      min(COALESCE(ct.user_id,cm.user_id)::text) AS "replacementUserId",count(*) AS covered,rec.shift_id,
+      CASE WHEN cv.kind='TEACHER' THEN rec.course_id END AS course_id
+      FROM document_groups g JOIN session_coverages cv ON cv.id=g.id JOIN class_session_records rec ON rec.id=cv.record_id JOIN classes cl ON cl.id=rec.class_id
       LEFT JOIN teachers t ON t.id=rec.titular_teacher_id LEFT JOIN monitors m ON m.id=rec.titular_monitor_id
       LEFT JOIN teachers ct ON ct.id=cv.teacher_id LEFT JOIN monitors cm ON cm.id=cv.monitor_id
-      WHERE cv.status IN ('PENDING','AUTHORIZED') AND cv.operation_id IS NOT NULL AND
+      WHERE cv.status IN ('PENDING','AUTHORIZED') AND rec.deleted_at IS NULL AND
       ((cv.kind='TEACHER' AND t.user_id=${ctx.user.id}::uuid) OR (cv.kind='MONITOR' AND m.user_id=${ctx.user.id}::uuid))
-      AND NOT EXISTS(SELECT 1 FROM session_coverage_document_links link WHERE link.operation_id=cv.operation_id)
+      AND NOT EXISTS(SELECT 1 FROM session_coverage_document_links link WHERE link.operation_id=g.document_id)
       AND NOT EXISTS(SELECT 1 FROM replacement_requests rr WHERE rr.id=cv.operation_id)
-      GROUP BY cv.operation_id,rec.date,cv.kind,cv.mode ORDER BY rec.date DESC LIMIT 100`);
+      GROUP BY g.document_id,rec.date,rec.class_id,rec.shift_id,CASE WHEN cv.kind='TEACHER' THEN rec.course_id END,cv.kind,cv.mode
+      ORDER BY rec.date DESC LIMIT 100
+    )
+    SELECT p."operationId",p.date,p."classId",p.classroom,p.kind,p.mode,p.hours,p."replacementUserId",
+      p.covered=(SELECT count(*) FROM class_session_records whole
+        WHERE whole.date=p.date AND whole.class_id=p."classId" AND whole.shift_id=p.shift_id
+          AND whole.deleted_at IS NULL AND (p.kind<>'TEACHER' OR whole.course_id=p.course_id)) AS "fullCoverage"
+    FROM pending p ORDER BY p.date DESC`);
   }
   /** Reemplazos registrados en el parte: por aprobar o aprobados sin documento del titular. */
   async coverageReview(principal: SessionPrincipal, q: OperationPageDto) {
@@ -463,10 +476,10 @@ export class OperationsService implements OnModuleInit, OnModuleDestroy {
     if (ctx.actor.role !== Role.ADMIN)
       throw new ForbiddenException('Solo administración aprueba reemplazos');
     return this.tx(ctx, async (tx) => {
-      const base = Prisma.sql`FROM session_coverages cv JOIN class_session_records rec ON rec.id=cv.record_id
+      const base = Prisma.sql`FROM (${coverageDocumentGroups()}) g JOIN session_coverages cv ON cv.id=g.id JOIN class_session_records rec ON rec.id=cv.record_id
         JOIN classes cl ON cl.id=rec.class_id JOIN courses co ON co.id=rec.course_id
         LEFT JOIN teachers t ON t.id=rec.titular_teacher_id LEFT JOIN users tu ON tu.id=t.user_id LEFT JOIN user_profiles tp ON tp.user_id=tu.id
-        LEFT JOIN session_coverage_document_links link ON link.operation_id=cv.operation_id
+        LEFT JOIN session_coverage_document_links link ON link.operation_id=g.document_id
         LEFT JOIN replacement_requests doc ON doc.id=link.request_id
         WHERE cv.kind='TEACHER' AND rec.deleted_at IS NULL 
           AND NOT EXISTS(SELECT 1 FROM replacement_requests rr WHERE rr.id=cv.operation_id)
@@ -490,10 +503,49 @@ export class OperationsService implements OnModuleInit, OnModuleDestroy {
     if(ctx.actor.role!==Role.TEACHER)throw new ForbiddenException('Solo el docente consulta sus coberturas');
     this.records.range(q);
     return this.tx(ctx,async tx=>{
-      const [data,total]=await Promise.all([
-        tx.$queryRaw`SELECT r.id,r.date,r.blocks,c.url_meet AS meet,c.url_classroom AS classroom FROM replacement_requests r JOIN classes c ON c.id=r.class_id WHERE r.status='APPROVED' AND r.subject_role='profesor' AND r.replacement_user_id=${ctx.user.id}::uuid AND r.date BETWEEN ${new Date(q.from)}::date AND ${new Date(q.to)}::date ORDER BY r.date,r.starts_at,r.id LIMIT ${q.limit} OFFSET ${(q.page-1)*q.limit}`,
-        tx.$queryRaw<{total:number}[]>`SELECT count(*)::int total FROM replacement_requests r WHERE r.status='APPROVED' AND r.subject_role='profesor' AND r.replacement_user_id=${ctx.user.id}::uuid AND r.date BETWEEN ${new Date(q.from)}::date AND ${new Date(q.to)}::date`,
-      ]);return {data,total:total[0].total,page:q.page,limit:q.limit};
+      const from = new Date(q.from), to = new Date(q.to);
+      const rows = await tx.$queryRaw<{
+        id: string | null; date: Date; blocks: WorkBlock[]; meet: string | null;
+        classroom: string | null; source: 'REQUEST' | 'PART';
+        mode: 'PLANNED' | 'EMERGENCY' | null; recordIds: number[] | null; total: number;
+      }[]>`
+        WITH assignments AS (
+          SELECT r.id,r.date,r.starts_at,
+            CASE WHEN EXISTS(SELECT 1 FROM session_coverages a WHERE a.operation_id=r.id AND a.kind='TEACHER')
+              THEN (SELECT coalesce(jsonb_agg(x.b ORDER BY x.ord),'[]'::jsonb) FROM jsonb_array_elements(r.blocks::jsonb) WITH ORDINALITY x(b,ord)
+                WHERE EXISTS(SELECT 1 FROM session_coverages a JOIN class_session_records rec ON rec.id=a.record_id
+                  WHERE a.operation_id=r.id AND a.kind='TEACHER' AND a.status='AUTHORIZED' AND rec.deleted_at IS NULL
+                    AND rec.hour_session_id=(x.b->>'hourSessionId')::int))
+              ELSE r.blocks::jsonb END AS blocks,c.url_meet AS meet,c.url_classroom AS classroom,
+            'REQUEST'::text AS source,NULL::text AS mode,NULL::int[] AS "recordIds"
+          FROM replacement_requests r JOIN classes c ON c.id=r.class_id
+          WHERE r.status='APPROVED' AND r.subject_role='profesor' AND r.replacement_user_id=${ctx.user.id}::uuid
+            AND r.date BETWEEN ${from}::date AND ${to}::date AND r.coverage_operation_id IS NULL
+            AND NOT EXISTS(SELECT 1 FROM session_coverage_document_links link WHERE link.request_id=r.id)
+            AND (NOT EXISTS(SELECT 1 FROM session_coverages applied WHERE applied.operation_id=r.id AND applied.kind='TEACHER')
+              OR EXISTS(SELECT 1 FROM session_coverages applied WHERE applied.operation_id=r.id AND applied.kind='TEACHER' AND applied.status='AUTHORIZED'))
+          UNION ALL
+          SELECT cv.operation_id,min(rec.date),min(rec.scheduled_start),
+            jsonb_agg(jsonb_build_object('classId',rec.class_id,'className',c.name,'courseId',rec.course_id,
+              'course',co.name,'shiftId',rec.shift_id,'hourSessionId',rec.hour_session_id,'period',rec.period,
+              'date',rec.date,'start',rec.scheduled_start,'end',rec.scheduled_end,'meet',c.url_meet,'classroom',c.url_classroom) ORDER BY rec.scheduled_start,rec.id),
+            CASE WHEN count(DISTINCT rec.class_id)=1 THEN min(c.url_meet) END,
+            CASE WHEN count(DISTINCT rec.class_id)=1 THEN min(c.url_classroom) END,
+            'PART',min(cv.mode::text),array_agg(rec.id ORDER BY rec.scheduled_start,rec.id)
+          FROM session_coverages cv JOIN class_session_records rec ON rec.id=cv.record_id
+          JOIN classes c ON c.id=rec.class_id JOIN courses co ON co.id=rec.course_id JOIN teachers t ON t.id=cv.teacher_id
+          WHERE cv.kind='TEACHER' AND cv.status='AUTHORIZED' AND cv.operation_id IS NOT NULL
+            AND t.user_id=${ctx.user.id}::uuid AND rec.deleted_at IS NULL AND rec.date BETWEEN ${from}::date AND ${to}::date
+            AND NOT EXISTS(SELECT 1 FROM replacement_requests applied WHERE applied.id=cv.operation_id AND applied.coverage_operation_id IS NULL)
+          GROUP BY cv.operation_id
+        ), totals AS (SELECT count(*)::int AS total FROM assignments)
+        SELECT page.id,page.date,page.blocks,page.meet,page.classroom,page.source,page.mode,page."recordIds",totals.total
+        FROM totals LEFT JOIN LATERAL (
+          SELECT * FROM assignments ORDER BY date,starts_at,id,source LIMIT ${q.limit} OFFSET ${(q.page-1)*q.limit}
+        ) page ON true ORDER BY page.date,page.starts_at,page.id,page.source`;
+      const data = rows.flatMap(({ id, date, blocks, meet, classroom, source, mode, recordIds }) =>
+        id ? [{ id, date, blocks, meet, classroom, source, ...(mode ? { mode, recordIds } : {}) }] : []);
+      return { data, total: rows[0]?.total ?? 0, page:q.page, limit:q.limit };
     });
   }
   private candidateSql(
@@ -503,7 +555,7 @@ export class OperationsService implements OnModuleInit, OnModuleDestroy {
     search?: string,
     id?: string,
   ) {
-    if(work.coverageOperationId)return Prisma.sql`FROM users u LEFT JOIN user_profiles p ON p.user_id=u.id WHERE u.id=${work.replacementUserId}::uuid AND u.is_active`;
+    if(work.coverageOperationId)return Prisma.sql`FROM users u LEFT JOIN user_profiles p ON p.user_id=u.id WHERE u.id=${work.replacementUserId}::uuid AND u.is_active ${id ? Prisma.sql`AND u.id=${id}::uuid` : Prisma.empty}`;
     const json = JSON.stringify(work.blocks);
     const name = Prisma.sql`COALESCE(NULLIF(BTRIM(concat_ws(' ',p.first_name,p.last_name)),''),u.email)`;
     const specific =
@@ -536,16 +588,18 @@ export class OperationsService implements OnModuleInit, OnModuleDestroy {
     )
       throw new BadRequestException('Selecciona hasta 50 bloques únicos');
     return this.tx(ctx, async (tx) => {
-      const w = await this.work(tx, ctx, q, hours),
-        where = this.candidateSql(w, ctx, q.date, q.search);
+      const exact = Boolean(q.candidateId);
+      const page = exact ? 1 : q.page;
+      const w = await this.work(tx, ctx, exact ? { ...q, candidateShiftId: undefined } : q, hours),
+        where = this.candidateSql(w, ctx, q.date, exact ? undefined : q.search, q.candidateId);
       const [data, total] = await Promise.all([
         tx.$queryRaw<
           { id: string; name: string; email: string; dni: string | null }[]
-        >`SELECT u.id,COALESCE(NULLIF(BTRIM(concat_ws(' ',p.first_name,p.last_name)),''),u.email) AS name,u.email,p.dni ${where} ORDER BY u.email LIMIT 20 OFFSET ${(q.page - 1) * 20}`,
+        >`SELECT u.id,COALESCE(NULLIF(BTRIM(concat_ws(' ',p.first_name,p.last_name)),''),u.email) AS name,u.email,p.dni ${where} ORDER BY u.email LIMIT 20 OFFSET ${(page - 1) * 20}`,
         tx.$queryRaw<{ total: number }[]>`SELECT count(*)::int total ${where}`,
       ]);
       const people=await requestPeople(tx,data.map(p=>p.id));
-      return { data:data.map(p=>({...p,...people.find(person=>person.id===p.id)})), total: total[0].total, page: q.page, limit: 20 };
+      return { data:data.map(p=>({...p,...people.find(person=>person.id===p.id)})), total: total[0].total, page, limit: 20 };
     });
   }
   private async notify(
@@ -645,7 +699,10 @@ export class OperationsService implements OnModuleInit, OnModuleDestroy {
       return existing[0];
     }
     const snapshot = await this.tx(ctx, async (tx) => {
+      if (dto.revisesId) await this.correctionParent(tx, ctx, dto);
       const work = await this.work(tx, ctx, dto, dto.hourSessionIds);
+      this.checkCoverageReplacement(work, dto.replacementUserId);
+      await this.assertNoDuplicateRequest(tx, ctx, work, dto);
       const coordinatorId=await this.coordinatorId(tx,work,dto.kind);
       if((work.subjectRole==='monitor'||dto.kind==='EMERGENCY')&&!work.supervisorId)throw new BadRequestException('Asigna un supervisor antes de solicitar el reemplazo');
       if (!dto.coverageOperationId && work.blocks.some((b) => new Date(b.end) <= new Date()))
@@ -726,12 +783,14 @@ export class OperationsService implements OnModuleInit, OnModuleDestroy {
     let signals: { id: string; origin: string }[] = [];
     const saved = await this.tx(ctx, async (tx) => {
       if(dto.coverageOperationId){
-        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${ctx.schema+':coverage-document:'+dto.coverageOperationId},0))::text`;
+        await lockCoverageDocument(tx,ctx.schema,dto.coverageOperationId);
         const [link]=await tx.$queryRaw<{request_id:string}[]>`SELECT request_id FROM session_coverage_document_links WHERE operation_id=${dto.coverageOperationId}::uuid FOR UPDATE`;
-        if(link&&link.request_id!==dto.revisesId)throw new ConflictException('Esta cobertura ya tiene un documento. Revisa la solicitud existente.');
+        if(link&&link.request_id!==dto.revisesId?.toLowerCase())throw new ConflictException('Esta cobertura ya tiene un documento. Revisa la solicitud existente.');
       }
-      if(dto.revisesId){const parent=await this.read(tx,ctx,dto.revisesId,true);if(parent.requester_user_id!==ctx.user.id||parent.status!=='CHANGES'||parent.cancellation_stage)throw new ConflictException('La solicitud no está disponible para corrección');await tx.$executeRaw`UPDATE replacement_requests SET status='SUPERSEDED',version=version+1,decided_by=${JSON.stringify(ctx.actor)}::jsonb,decided_at=clock_timestamp(),decision_reason='Documento corregido y reenviado' WHERE id=${parent.id}::uuid`;await tx.$executeRaw`INSERT INTO replacement_request_events(request_id,action,actor,reason) VALUES(${parent.id}::uuid,'RESUBMITTED',${JSON.stringify(ctx.actor)}::jsonb,${id})`;}
+      if(dto.revisesId){const parent=await this.correctionParent(tx,ctx,dto,true);await tx.$executeRaw`UPDATE replacement_requests SET status='SUPERSEDED',version=version+1,decided_by=${JSON.stringify(ctx.actor)}::jsonb,decided_at=clock_timestamp(),decision_reason='Documento corregido y reenviado' WHERE id=${parent.id}::uuid`;await tx.$executeRaw`INSERT INTO replacement_request_events(request_id,action,actor,reason) VALUES(${parent.id}::uuid,'RESUBMITTED',${JSON.stringify(ctx.actor)}::jsonb,${id})`;}
       const work = await this.work(tx, ctx, dto, dto.hourSessionIds);
+      this.checkCoverageReplacement(work, dto.replacementUserId);
+      await this.assertNoDuplicateRequest(tx, ctx, work, dto, true);
       if (!isDeepStrictEqual(work.blocks, snapshot.work.blocks))
         throw new ConflictException('Cambió el horario; revisa los bloques');
       const eligible = await tx.$queryRaw<
@@ -753,7 +812,7 @@ export class OperationsService implements OnModuleInit, OnModuleDestroy {
         `${name} · ${work.blocks[0].className} · ${work.blocks
           .map((b) => b.course)
           .filter((v, i, a) => a.indexOf(v) === i)
-          .join(', ')} · ${work.blocks.length} bloque(s) · ${dto.date}`,
+          .join(', ')} · ${work.blocks.length} bloque(s) · ${limaDate(dto.date)}`,
         r.id,
         'REQUESTED',
       );
@@ -813,6 +872,37 @@ export class OperationsService implements OnModuleInit, OnModuleDestroy {
     if (!r) throw new NotFoundException('Solicitud no encontrada');
     return r;
   }
+  private checkCoverageReplacement(work: Work, replacementUserId: string) {
+    if (work.coverageOperationId && work.replacementUserId?.toLowerCase() !== replacementUserId.toLowerCase())
+      throw new BadRequestException('El reemplazante se toma de la cobertura registrada en el parte');
+  }
+  /** Evita repetir una solicitud normal viva: mismo sujeto, día, bloques y reemplazante. Otros candidatos sí pueden competir (solo uno se aprueba). */
+  private async assertNoDuplicateRequest(tx: SessionTx, ctx: Context, work: Work, dto: { date: string; replacementUserId: string; revisesId?: string; coverageOperationId?: string }, lock = false) {
+    if (dto.coverageOperationId) return;
+    const subject = work.subjectUserId, hours = work.blocks.map((b) => b.hourSessionId);
+    if (lock)
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`${ctx.schema}:request-subject:${subject ?? work.classId}:${dto.date}`},0))::text`;
+    const [duplicate] = await tx.$queryRaw<{ id: string }[]>`
+      SELECT r.id FROM replacement_requests r
+      WHERE r.date=${new Date(dto.date)}::date AND r.subject_role=${work.subjectRole} AND r.coverage_operation_id IS NULL
+        AND (r.subject_user_id=${subject}::uuid OR (${subject}::uuid IS NULL AND r.subject_user_id IS NULL AND r.class_id IS NOT DISTINCT FROM ${work.classId}::uuid))
+        AND r.replacement_user_id=${dto.replacementUserId}::uuid
+        AND r.status IN ('PENDING','ADMIN_PENDING','CHANGES','APPROVED')
+        AND (r.cancellation_stage IS NULL OR r.cancellation_stage='CHANGES')
+        AND r.id IS DISTINCT FROM ${dto.revisesId?.toLowerCase() ?? null}::uuid
+        AND EXISTS(SELECT 1 FROM jsonb_array_elements(r.blocks) b WHERE (b->>'hourSessionId')::int = ANY(${hours}::int[]))
+      LIMIT 1`;
+    if (duplicate)
+      throw new ConflictException('Ya tienes una solicitud en trámite o aprobada para esos bloques de esa fecha con el mismo reemplazante. Revísala en Solicitudes.');
+  }
+  private async correctionParent(tx: SessionTx, ctx: Context, dto: { revisesId?: string; coverageOperationId?: string }, lock = false) {
+    const parent = await this.read(tx, ctx, dto.revisesId!, lock);
+    if (parent.requester_user_id !== ctx.user.id || parent.status !== 'CHANGES' || parent.cancellation_stage)
+      throw new ConflictException('La solicitud no está disponible para corrección');
+    if ((parent.coverage_operation_id ?? null) !== (dto.coverageOperationId?.toLowerCase() ?? null))
+      throw new BadRequestException('La corrección debe mantener la cobertura del parte de la solicitud original');
+    return parent;
+  }
   async detail(principal: SessionPrincipal, id: string) {
     const ctx = await this.contexts.get(principal);
     return this.tx(ctx, async (tx) => {
@@ -844,10 +934,54 @@ export class OperationsService implements OnModuleInit, OnModuleDestroy {
     if(reason.length<3)throw new BadRequestException('Indica el motivo del rechazo, corrección o cancelación');
     let signals: { id: string; origin: string }[] = [];
     const saved = await this.tx(ctx, async (tx) => {
+      // Igual orden que al presentar una corrección: grupo, solicitud, partes.
+      const initial = await this.read(tx, ctx, id);
+      if (initial.coverage_operation_id) await lockCoverageDocument(tx, ctx.schema, initial.coverage_operation_id);
       const r = await this.read(tx, ctx, id, true);
       if(r.version!==dto.expectedVersion)throw new ConflictException('La solicitud cambió o ya fue resuelta');
       const reviewerId=await this.reviewerId(tx,r);
       const next=replacementDecision(r,dto.status,{id:ctx.user.id,admin:ctx.actor.role===Role.ADMIN,reviewer:reviewerId===ctx.user.id},Boolean(reviewerId));
+      if(next.apply&&r.coverage_operation_id){
+        const stale = 'Cambió la cobertura del parte; revisa sus bloques antes de aprobar el documento';
+        const [link] = await tx.$queryRaw<{ request_id: string }[]>`
+          SELECT request_id FROM session_coverage_document_links WHERE operation_id=${r.coverage_operation_id}::uuid`;
+        if(link?.request_id!==r.id)throw new ConflictException(stale);
+        const work = await coverageWork(tx,r.subject_user_id!,{
+          coverageOperationId:r.coverage_operation_id,date:r.date.toISOString().slice(0,10),
+          classId:r.class_id??undefined,kind:r.kind,
+        },r.blocks.map(b=>b.hourSessionId),true).catch((error:unknown)=>{
+          if(error instanceof NotFoundException||error instanceof BadRequestException||error instanceof ForbiddenException)
+            throw new ConflictException(stale);
+          throw error;
+        });
+        if(work.replacementUserId!==r.replacement_user_id||work.subjectRole!==r.subject_role||
+          !isDeepStrictEqual(work.blocks,r.blocks))throw new ConflictException(stale);
+        if(work.needsPartAuthorization)
+          throw new ConflictException('Autoriza primero la cobertura en el parte');
+        const pending = work.rows.filter(row=>row.status==='PENDING');
+        if(pending.length){
+          const parts = await tx.classSessionRecord.findMany({where:{id:{in:pending.map(row=>row.id)}}});
+          const byId = new Map(parts.map(part=>[part.id,part]));
+          for(const row of pending){
+            const part = byId.get(row.id)!;
+            await assertPartTeacherAvailable(tx,part,row.teacherId!);
+            await SessionJournalService.coverageConflict(tx,part.id,part.scheduledStart,part.scheduledEnd,'TEACHER',row.teacherId!,part.date);
+          }
+          const changed = await tx.$executeRaw`UPDATE session_coverages SET status='AUTHORIZED',resolved_by=${JSON.stringify(ctx.actor)}::jsonb,
+            resolved_at=clock_timestamp() WHERE id=ANY(${pending.map(row=>row.coverageId)}::int[]) AND status='PENDING'`;
+          if(changed!==pending.length)throw new ConflictException(stale);
+          await tx.classSessionRecord.updateMany({where:{id:{in:pending.map(row=>row.id)}},data:{version:{increment:1}}});
+          await closeCoverageProposals(tx, ctx.schema, pending.map(row=>row.coverageId));
+          const coverages = await tx.sessionCoverage.findMany({where:{id:{in:pending.map(row=>row.coverageId)}}});
+          for (const coverage of coverages) {
+            const part = byId.get(coverage.recordId);
+            if (part) await notifyReplacementTeacher(tx, ctx.schema, [part], coverage, 'AUTHORIZED');
+          }
+        }
+        await tx.$executeRaw`INSERT INTO session_audit_events(record_id,action,actor,after,reason)
+          SELECT c.record_id,'DOCUMENT_APPROVED',${JSON.stringify(ctx.actor)}::jsonb,to_jsonb(c),'Documento posterior revisado y autorizado'
+          FROM session_coverages c WHERE c.id=ANY(${work.rows.map(row=>row.coverageId)}::int[]) AND c.status='AUTHORIZED'`;
+      }
       if(next.revoke)await this.revokeReplacement(tx,ctx,r,reason);
       if (next.apply && !r.coverage_operation_id) {
         if(r.subject_role==='monitor')await tx.$queryRaw`SELECT id FROM monitors WHERE user_id=${r.replacement_user_id}::uuid FOR UPDATE`;
@@ -911,14 +1045,10 @@ export class OperationsService implements OnModuleInit, OnModuleDestroy {
         ReplacementRequest[]
       >`UPDATE replacement_requests SET status=${next.status},cancellation_stage=${next.cancellationStage},cancellation_reason=CASE WHEN ${next.event}='CANCELLATION_REQUESTED' THEN ${reason} ELSE cancellation_reason END,reviewed_by=CASE WHEN ${next.event}='REVIEW_APPROVED' THEN ${JSON.stringify(ctx.actor)}::jsonb ELSE reviewed_by END,reviewed_at=CASE WHEN ${next.event}='REVIEW_APPROVED' THEN clock_timestamp() ELSE reviewed_at END,version=version+1,decided_by=${JSON.stringify(ctx.actor)}::jsonb,decision_reason=${reason},decided_at=clock_timestamp() WHERE id=${id}::uuid RETURNING *`;
       await tx.$executeRaw`INSERT INTO replacement_request_events(request_id,action,actor,reason) VALUES(${id}::uuid,${next.event},${JSON.stringify(ctx.actor)}::jsonb,${reason})`;
-      if(next.apply&&r.coverage_operation_id){
-        await tx.$executeRaw`UPDATE session_coverages SET status='AUTHORIZED',resolved_by=${JSON.stringify(ctx.actor)}::jsonb,resolved_at=clock_timestamp() WHERE operation_id=${r.coverage_operation_id}::uuid AND status='PENDING'`;
-        await tx.$executeRaw`INSERT INTO session_audit_events(record_id,action,actor,after,reason) SELECT record_id,'DOCUMENT_APPROVED',${JSON.stringify(ctx.actor)}::jsonb,to_jsonb(c),'Documento posterior revisado y autorizado' FROM session_coverages c WHERE operation_id=${r.coverage_operation_id}::uuid`;
-      }
       if (next.apply && !r.coverage_operation_id) await this.applyApproved(tx);
       const recipients = [
         { id: r.requester_user_id, origin: ctx.schema },
-        ...(next.apply
+        ...((next.apply && !r.coverage_operation_id) || next.revoke
           ? [{ id: r.replacement_user_id, origin: ctx.schema }]
           : []),
       ];
@@ -935,7 +1065,7 @@ export class OperationsService implements OnModuleInit, OnModuleDestroy {
             REJECTED: 'rechazada',
             CANCELLED: 'cancelada',
           }[next.event] ?? ({ADMIN_PENDING:'enviada a administración',REVIEW_APPROVED:'revisada; pendiente de permiso administrativo',CHANGES:'devuelta para corregir',CANCELLATION_REQUESTED:'con cancelación solicitada',CANCELLATION_REVIEWED:'con cancelación remitida al administrador',CANCELLATION_CHANGES:'con cancelación por corregir',CANCELLATION_REJECTED:'con cancelación rechazada'}[next.event]??next.event)),
-        `${r.date.toISOString().slice(0, 10)} · ${r.blocks.length} bloque(s). ${reason}`,
+        `${limaDate(r.date)} · ${r.blocks.length} bloque(s). Revisa el detalle y el motivo en Solicitudes.`,
         id,
         next.event+':'+updated.version,
       );

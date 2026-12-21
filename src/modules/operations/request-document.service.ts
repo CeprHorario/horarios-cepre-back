@@ -1,7 +1,9 @@
 import { drawReplacementLetter } from './request-letter';
 import {
   BadRequestException,
+  HttpException,
   Injectable,
+  Logger,
   PayloadTooLargeException,
 } from '@nestjs/common';
 import { PDFDocument, PDFDict, PDFName } from 'pdf-lib';
@@ -13,6 +15,7 @@ import { replacementWord } from './request-word';
 export const MAX_REQUEST_PDF = 2 * 1024 * 1024;
 @Injectable()
 export class RequestDocuments {
+  private readonly logger = new Logger(RequestDocuments.name);
   private readonly storage: Storage;
   constructor(private readonly config: ConfigService) {
     const endpoint = config.get<string>('STORAGE_EMULATOR_HOST');
@@ -96,22 +99,35 @@ export class RequestDocuments {
           throw new BadRequestException(
             'Solo se aceptan evidencias PDF, PNG o JPEG',
           );
-        const optimized = compress
-          ? await image
-              .rotate()
-              .resize({
-                width: 1800,
-                height: 2400,
-                fit: 'inside',
-                withoutEnlargement: true,
-              })
-              .jpeg({ quality: 70, mozjpeg: true })
-              .toBuffer()
-          : bytes;
-        const embedded =
-          compress || metadata.format === 'jpeg'
-            ? await doc.embedJpg(optimized)
-            : await doc.embedPng(optimized);
+        let embedded: Awaited<ReturnType<PDFDocument['embedPng']>>;
+        try {
+          // La cabecera puede ser válida y el contenido estar dañado: falla al decodificar.
+          const optimized = compress
+            ? await image
+                .rotate()
+                .resize({
+                  width: 1800,
+                  height: 2400,
+                  fit: 'inside',
+                  withoutEnlargement: true,
+                })
+                .jpeg({ quality: 70, mozjpeg: true })
+                .toBuffer()
+            : bytes;
+          embedded =
+            compress || metadata.format === 'jpeg'
+              ? await doc.embedJpg(optimized)
+              : await doc.embedPng(optimized);
+        } catch (error) {
+          // Solo un archivo ilegible es culpa del docente; agotamiento de memoria u otros errores HTTP siguen su curso.
+          if (error instanceof HttpException) throw error;
+          if ((error as { code?: string } | null)?.code === 'ENOMEM') throw error;
+          this.logger.warn(`Evidencia ilegible: ${error instanceof Error ? error.message : String(error)}`);
+          throw new BadRequestException(
+            'La imagen de evidencia está dañada o no se puede leer',
+            { cause: error },
+          );
+        }
         const p = doc.addPage([595, 842]),
           scale = Math.min(505 / embedded.width, 720 / embedded.height);
         p.drawText('Evidencia: ' + safe(file.originalname).slice(0, 70), {

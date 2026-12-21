@@ -64,6 +64,7 @@ export class ReplacementDraftDto extends RequestContextDto {
 }
 export class ReplacementCandidateDto extends RequestContextDto {
   @IsOptional() @IsString() @Matches(/^\d+(,\d+)*$/) hours?: string;
+  @IsOptional() @IsUUID('all') candidateId?: string;
   @Type(() => Number) @IsInt() @Min(1) page = 1;
   @IsOptional() @IsString() @MaxLength(100) search?: string;
 }

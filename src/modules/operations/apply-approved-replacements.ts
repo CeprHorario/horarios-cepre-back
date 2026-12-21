@@ -11,7 +11,9 @@ export async function applyApprovedReplacements(tx: SessionTx) {
     SELECT r.id,(b->>'classId')::uuid,(b->>'hourSessionId')::int,'Cambió el horario aprobado; revisar antes de aplicar el reemplazo'
     FROM replacement_requests r CROSS JOIN jsonb_array_elements(r.blocks) b
     LEFT JOIN class_session_records rec ON rec.date=r.date AND rec.class_id=(b->>'classId')::uuid AND rec.hour_session_id=(b->>'hourSessionId')::int
-    WHERE r.status='APPROVED' AND r.subject_role IN ('profesor','monitor') AND
+    WHERE r.status='APPROVED' AND r.coverage_operation_id IS NULL
+      AND NOT EXISTS(SELECT 1 FROM session_coverage_document_links link WHERE link.request_id=r.id)
+      AND r.subject_role IN ('profesor','monitor') AND
       EXISTS(SELECT 1 FROM class_session_records day WHERE day.date=r.date AND day.class_id=(b->>'classId')::uuid)
       AND (rec.id IS NULL OR rec.scheduled_start<>(b->>'start')::timestamptz OR rec.scheduled_end<>(b->>'end')::timestamptz)
     ON CONFLICT DO NOTHING RETURNING request_id
@@ -24,7 +26,9 @@ export async function applyApprovedReplacements(tx: SessionTx) {
     JOIN class_session_records rec ON rec.date=r.date AND rec.class_id=(b->>'classId')::uuid AND rec.hour_session_id=(b->>'hourSessionId')::int
     JOIN users u ON u.id=r.replacement_user_id LEFT JOIN user_profiles p ON p.user_id=u.id
     LEFT JOIN teachers t ON t.user_id=u.id AND r.subject_role='profesor' LEFT JOIN monitors m ON m.user_id=u.id AND r.subject_role='monitor'
-    WHERE r.status='APPROVED' AND r.subject_role IN ('profesor','monitor') AND rec.deleted_at IS NULL
+    WHERE r.status='APPROVED' AND r.coverage_operation_id IS NULL
+      AND NOT EXISTS(SELECT 1 FROM session_coverage_document_links link WHERE link.request_id=r.id)
+      AND r.subject_role IN ('profesor','monitor') AND rec.deleted_at IS NULL
       AND NOT EXISTS(SELECT 1 FROM replacement_application_issues issue WHERE issue.request_id=r.id)
       AND rec.scheduled_start=(b->>'start')::timestamptz AND rec.scheduled_end=(b->>'end')::timestamptz
       AND NOT EXISTS(SELECT 1 FROM session_coverages c WHERE c.record_id=rec.id AND c.kind=CASE WHEN r.subject_role='profesor' THEN 'TEACHER' ELSE 'MONITOR' END AND c.status IN ('PENDING','AUTHORIZED'))

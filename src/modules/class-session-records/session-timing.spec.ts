@@ -20,4 +20,29 @@ describe('Tolerancia y horas de un bloque',()=>{
    timingResult(record,data,new Date('2026-11-19T21:07Z'),new Date('2026-11-19T22:00Z'),actor);expect((data.structuredObservations as unknown[]).length).toBe(1);
    const emergency:Prisma.ClassSessionRecordUncheckedUpdateInput={classState:'RE'};timingResult(record,emergency,new Date('2026-11-19T21:07Z'),new Date('2026-11-19T22:00Z'),actor);expect(emergency).toEqual({classState:'RE'});
  });
+ it('sin hora real no infiere tardanza aunque haya pasado la tolerancia; T explícita no cambia',()=>{
+   const normal:Prisma.ClassSessionRecordUncheckedUpdateInput={classState:'N'};timingResult(record,normal,null,new Date('2026-11-19T22:00Z'),actor);expect(normal).toEqual({classState:'N'});
+   const late:Prisma.ClassSessionRecordUncheckedUpdateInput={classState:'T'};timingResult(record,late,null,new Date('2026-11-19T22:00Z'),actor);expect(late).toEqual({classState:'T'});
+   const kept:Prisma.ClassSessionRecordUncheckedUpdateInput={};timingResult(record,kept,null,new Date('2026-11-19T22:00Z'),actor);expect(kept).toEqual({});
+ });
+ it('limpia la tardanza automática residual si el estado resultante no es T',()=>{
+   const residual={...record,classState:'T',timingPolicy:{latenessToleranceMinutes:3,breakMinutes:5,automaticLateness:true}} as unknown as ClassSessionRecord;
+   const now=new Date('2026-11-19T22:00Z');
+   for(const state of ['N','SD','RE','RN']){
+     const data:Prisma.ClassSessionRecordUncheckedUpdateInput={classState:state};timingResult(residual,data,null,now,actor);
+     expect(data.classState).toBe(state);expect(data.timingPolicy).toEqual({latenessToleranceMinutes:3,breakMinutes:5,automaticLateness:false});
+   }
+   const unchanged:Prisma.ClassSessionRecordUncheckedUpdateInput={};timingResult(residual,unchanged,null,now,actor);expect(unchanged).toEqual({});
+   const same:Prisma.ClassSessionRecordUncheckedUpdateInput={classState:'T'};timingResult(residual,same,null,now,actor);expect(same).toEqual({classState:'T'});
+ });
+ it('T automática con inicio dentro de tolerancia vuelve a N; fuera de ella sigue T',()=>{
+   const residual={...record,classState:'T',timingPolicy:{latenessToleranceMinutes:3,breakMinutes:5,automaticLateness:true}} as unknown as ClassSessionRecord;
+   const back:Prisma.ClassSessionRecordUncheckedUpdateInput={};timingResult(residual,back,new Date('2026-11-19T21:03Z'),new Date('2026-11-19T22:00Z'),actor);
+   expect(back).toEqual({classState:'N',timingPolicy:{latenessToleranceMinutes:3,breakMinutes:5,automaticLateness:false}});
+   const still:Prisma.ClassSessionRecordUncheckedUpdateInput={};timingResult(residual,still,new Date('2026-11-19T21:04Z'),new Date('2026-11-19T22:00Z'),actor);
+   expect(still.classState).toBe('T');expect(still.timingPolicy).toEqual({latenessToleranceMinutes:3,breakMinutes:5,automaticLateness:true});
+ });
+ it('RN sin hora no genera la nota automática',()=>{
+   const data:Prisma.ClassSessionRecordUncheckedUpdateInput={classState:'RN'};timingResult(record,data,null,new Date('2026-11-19T22:00Z'),actor);expect(data).toEqual({classState:'RN'});
+ });
 });

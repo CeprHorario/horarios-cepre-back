@@ -18,7 +18,7 @@ suite(
       await fixture.close();
     });
 
-    it('confirma la transacción y avisa a todos los candidatos aunque el titular sea nulo', async () => {
+    it('avisa a quienes gestionan la propuesta sin difundirla a otros docentes elegibles', async () => {
       const db = fixture.client();
       const record = await fixture.record();
       expect(record.titularTeacherId).toBeNull();
@@ -48,15 +48,15 @@ suite(
             schema: fixture.schema,
           },
         );
-        expect(recipients.length).toBeGreaterThanOrEqual(140);
+        expect(recipients.map(r => r.id)).toContain(fixture.principals.supervisor.userId);
       });
-      const result = await fixture.pg.query(
+      const result = await fixture.pg.query<{ total: number }>(
         'SELECT count(*)::int total FROM public.operation_notifications n JOIN "' +
           fixture.schema +
           '".users u ON u.id=n.recipient_id WHERE n.process_schema=$1 AND u.email LIKE $2',
         [fixture.schema, 'fanout-%@test.invalid'],
       );
-      expect(result.rows[0].total).toBe(140);
+      expect(result.rows[0].total).toBe(0);
     });
   },
 );

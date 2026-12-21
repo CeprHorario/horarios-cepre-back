@@ -58,6 +58,18 @@ describe('Formulario y evidencias de reemplazo', () => {
     expect(result.getPage(2).getSize()).toEqual({ width: 400, height: 300 });
     expect(Buffer.from(await evidence.save())).toEqual(original);
   });
+  it('rechaza con 400 una imagen PNG con cabecera válida y contenido dañado', async () => {
+    const sharp = (await import('sharp')).default;
+    const valid = await sharp({ create: { width: 40, height: 40, channels: 3, background: '#808080' } }).png().toBuffer();
+    const damaged = Buffer.concat([valid.subarray(0, 41), Buffer.alloc(24)]);
+    for (const compress of [true, false])
+      await expect(
+        service.generate([{ label: 'Motivo', value: 'Imagen dañada' }], [attachment(damaged, 'image/png')], compress),
+      ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      service.generate([{ label: 'Motivo', value: 'Imagen válida' }], [attachment(valid, 'image/png')], true),
+    ).resolves.toBeInstanceOf(Buffer);
+  });
   it('rechaza archivos que dicen ser PDF y no pueden leerse', async () => {
     await expect(
       service.generate([], [attachment(Buffer.from('not a PDF'))], false),

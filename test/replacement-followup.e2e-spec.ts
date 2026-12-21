@@ -405,6 +405,62 @@ suite(
       ).toContain('no tiene docente titular');
     });
 
+    it('rechazar RN cierra el pendiente y avisa a titular y reemplazante sin el motivo', async () => {
+      const record = await part(await room());
+      await propose(record);
+      const row = (await review()).data.find(r => r.recordId === record.id)!;
+      const cv = await db().sessionCoverage.findUniqueOrThrow({ where: { id: row.coverageId } });
+      const teacher = await db().teacher.findUniqueOrThrow({ where: { id: replacementId } });
+      const event = async (key: string) => (await f.pg.query<{recipient_id:string;title:string;message:string;resolved_at:Date|null}>(
+        'SELECT recipient_id,title,message,resolved_at FROM public.operation_notifications WHERE process_schema=$1 AND dedupe_key=$2',
+        [f.schema, `${f.schema}:${key}`],
+      )).rows;
+      expect(await event(`replacement-teacher:${cv.operationId}:PROPOSED`)).toMatchObject([{recipient_id:teacher.userId}]);
+      await resolve(row, 'REJECTED');
+      await expect(resolve(row, 'REJECTED')).rejects.toMatchObject({status:409});
+      expect((await event(`coverage-document:${cv.operationId}:PENDING`))[0]?.resolved_at).toBeInstanceOf(Date);
+      const titularNotice = await event(`replacement-titular:coverage:${cv.id}:REJECTED`);
+      expect(titularNotice).toMatchObject([{recipient_id:f.principals.teacher.userId,message:'Ya no necesitas adjuntar documento para este reemplazo.'}]);
+      const teacherNotice = await event(`replacement-teacher:coverage:${cv.id}:REJECTED`);
+      expect(teacherNotice).toMatchObject([{recipient_id:teacher.userId,title:'Reemplazo rechazado'}]);
+      expect(JSON.stringify([titularNotice,teacherNotice])).not.toContain('Decisión administrativa de prueba');
+    });
+
+    it('avisa al monitor una vez por RE y conserva el pendiente mientras otro bloque siga autorizado', async () => {
+      const classId = await room();
+      const {operationId,data} = await emergency([await part(classId), await part(classId)]);
+      const all = async (pattern: string) => (await f.pg.query<{recipient_id:string;resolved_at:Date|null}>(
+        'SELECT recipient_id,resolved_at FROM public.operation_notifications WHERE process_schema=$1 AND dedupe_key LIKE $2',
+        [f.schema,`${f.schema}:${pattern}`],
+      )).rows;
+      const monitorNotices = await all(`part-emergency:${operationId}:%`);
+      expect(monitorNotices.filter(n => n.recipient_id === f.principals.monitor.userId)).toHaveLength(1);
+      expect(monitorNotices.filter(n => n.recipient_id === f.principals.supervisor.userId)).toHaveLength(0);
+      for(const [i,cv] of data.entries()){
+        const row = (await review()).data.find(r => r.coverageId === cv.id)!;
+        await resolve(row,'REVOKED');
+        const [pending] = await all(`coverage-document:${operationId}:AUTHORIZED`);
+        if(i===0) expect(pending.resolved_at).toBeNull();
+        else expect(pending.resolved_at).toBeInstanceOf(Date);
+        await expect(resolve(row,'REVOKED')).rejects.toMatchObject({status:409});
+        expect(await all(`replacement-teacher:coverage:${cv.id}:REVOKED`)).toHaveLength(1);
+      }
+    });
+
+    it('un RE del mismo curso con dos titulares envía un solo aviso completo al monitor', async () => {
+      const classId = await room();
+      const user = await db().user.create({data:{email:'segunda-titular@test.invalid',role:'profesor'}});
+      const other = await db().teacher.create({data:{userId:user.id,courseId:1,jobStatus:'FullTime'}});
+      const first = await part(classId), second = await part(classId,other.id);
+      const {operationId} = await emergency([first,second]);
+      const {rows} = await f.pg.query<{message:string}>(`SELECT message FROM public.operation_notifications
+        WHERE process_schema=$1 AND recipient_id=$2 AND dedupe_key LIKE $3`,
+      [f.schema,f.principals.monitor.userId,`${f.schema}:part-emergency:${operationId}:%`]);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].message).toContain(`${first.period}º y ${second.period}º bloque`);
+      expect(rows[0].message).not.toContain('incidencia');
+    });
+
     it('las observaciones del titular y del reemplazante van al historial de cada uno', async () => {
       const classId = await room(),
         record = await part(classId);

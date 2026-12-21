@@ -12,8 +12,12 @@ export function operationalMonday(date: string): string {
   const weekday = new Date(date + 'T12:00:00Z').getUTCDay();
   return plusDays(date, weekday === 0 ? 1 : 1 - weekday);
 }
+/** Valores del enum Prisma `Weekday` (persistidos): no los uses como texto para personas. */
 export const weekDays = ['Domingo','Lunes','Martes','Miercoles','Jueves','Viernes','Sabado'] as const;
+/** Etiquetas de presentación, con tildes. */
+export const weekdayLabels = ['Domingo','Lunes','Martes','Miércoles','Jueves','Viernes','Sábado'] as const;
 export interface WeekPlan { week_start: Date; advanced_weekday: number|null; version: number; generated_at: Date|null }
+const isoDate = (value: Date|null) => value ? value.toISOString().slice(0,10) : null;
 export async function advanceWindow(tx: SessionTx, monday: string, now: Date) {
   const config = await tx.sessionOperationalConfig.findUniqueOrThrow({where:{id:1}});
   const scheduled = await tx.$queryRaw<{weekday:string; first:string}[]>`
@@ -26,10 +30,45 @@ export async function advanceWindow(tx: SessionTx, monday: string, now: Date) {
     const academicDate = plusDays(monday,index);
     if (!block || !config.startsOn || !config.endsOn || new Date(academicDate)<config.startsOn || new Date(academicDate)>config.endsOn) return [];
     const cutoff = new Date(Date.parse(`${sunday}T${block.first}-05:00`) - 3600000);
-    return [{weekday:index+1, label:weekDays[index+1], academicDate, cutoff:cutoff.toISOString(), canChoose:config.enabled && now<cutoff}];
+    return [{weekday:index+1, label:weekdayLabels[index+1], academicDate, cutoff:cutoff.toISOString(), canChoose:config.enabled && now<cutoff}];
   });
   const cutoff = days.length ? days.map(day=>day.cutoff).sort().at(-1)! : new Date(`${sunday}T00:00:00-05:00`).toISOString();
-  return {days, cutoff, sunday};
+  return {days, cutoff, sunday, enabled:config.enabled, scheduled:scheduled.length>0, period:{startsOn:isoDate(config.startsOn), endsOn:isoDate(config.endsOn)}};
+}
+
+/** Causas informativas (H15), por orden de precedencia. No cambian `canChoose` ni la elegibilidad. */
+export type PlanningBlockedReason = 'GENERATION_DISABLED'|'NO_SCHEDULES'|'OUT_OF_PERIOD'|'CURRENT_NOT_GENERATED'|'ALREADY_GENERATED'|'DEADLINE_PASSED';
+export type PlanningDayReason = 'GENERATION_DISABLED'|'CURRENT_NOT_GENERATED'|'ALREADY_GENERATED'|'DEADLINE_PASSED';
+
+/**
+ * Elegibilidad final de los días de la próxima semana y su causa.
+ * - Un día se elige si la ventana lo permite, la semana actual está generada y la próxima no.
+ * - `reason` solo acompaña a los días devueltos con `canChoose=false`.
+ * - `blockedReason` es `null` cuando algún día se puede elegir.
+ */
+export function explainPlanning<T extends {cutoff:string; canChoose:boolean}>(
+  window: {enabled:boolean; scheduled:boolean; days:T[]},
+  state: {currentGenerated:boolean; nextGenerated:boolean; now:Date},
+) {
+  // Con la generación habilitada y las semanas en orden, un día bloqueado solo puede estar vencido.
+  const dayReason = (): PlanningDayReason =>
+    !window.enabled ? 'GENERATION_DISABLED'
+      : !state.currentGenerated ? 'CURRENT_NOT_GENERATED'
+        : state.nextGenerated ? 'ALREADY_GENERATED'
+          : 'DEADLINE_PASSED';
+  const days = window.days.map((day): T & {canChoose:boolean; reason?:PlanningDayReason} => {
+    const canChoose = day.canChoose && state.currentGenerated && !state.nextGenerated;
+    return canChoose ? {...day, canChoose} : {...day, canChoose, reason: dayReason()};
+  });
+  const canChoose = days.some(day => day.canChoose);
+  const blockedReason: PlanningBlockedReason|null = canChoose ? null
+    : !window.enabled ? 'GENERATION_DISABLED'
+      : !window.scheduled ? 'NO_SCHEDULES'
+        : !days.length ? 'OUT_OF_PERIOD'
+          : !state.currentGenerated ? 'CURRENT_NOT_GENERATED'
+            : state.nextGenerated ? 'ALREADY_GENERATED'
+              : 'DEADLINE_PASSED';
+  return {days, canChoose, blockedReason};
 }
 export async function findWeekPlan(tx: SessionTx, monday: string): Promise<WeekPlan|undefined> {
   const [row] = await tx.$queryRaw<WeekPlan[]>`SELECT week_start,advanced_weekday,version,generated_at FROM session_week_plans WHERE week_start=${new Date(monday)}::date`;

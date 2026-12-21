@@ -4,6 +4,8 @@ import { ClassSessionRecordsService } from '../src/modules/class-session-records
 import { SessionJournalService } from '../src/modules/class-session-records/session-journal.service';
 import { PrismaService } from '../src/database/prisma/prisma.service';
 import { SchemaManagerService } from '../src/database/schema-manager/schema-manger.service';
+import { ValidationPipe } from '@nestjs/common';
+import { OperationalConfigDto } from '../src/modules/class-session-records/session.dto';
 
 const suite = process.env.TEST_DATABASE_URL ? describe : describe.skip;
 suite('Generación semanal de partes', () => {
@@ -57,5 +59,31 @@ suite('Generación semanal de partes', () => {
     const byShift=(shiftId:number)=>fixture.context.run({schema:fixture.schema,routing:{adminSchema:fixture.schema,userSchema:fixture.schema}},()=>records.journals(fixture.principals.admin,{page:1,limit:25,classId:fixture.classId,shiftId}));
     expect((await byShift(1)).total).toBe(7);
     expect((await byShift(999)).total).toBe(0);
+  });
+  it('la configuración operativa dice qué fecha falla, en tuteo y sin guardar',async()=>{
+    const before=await fixture.client().sessionOperationalConfig.findUniqueOrThrow({where:{id:1}});
+    const save=(dto:{enabled:boolean;startsOn?:string|null;endsOn?:string|null})=>fixture.context.run({schema:fixture.schema,routing:{adminSchema:fixture.schema,userSchema:fixture.schema}},()=>journal.configuration(fixture.principals.admin,{...dto,expectedVersion:before.version,reason:'Prueba de validación'}));
+    await expect(save({enabled:true,startsOn:'2026-12-21',endsOn:'2026-12-20'})).rejects.toMatchObject({status:400,message:'La fecha de fin debe ser igual o posterior a la fecha de inicio'});
+    await expect(save({enabled:false,startsOn:'2026-12-21',endsOn:'2026-12-20'})).rejects.toMatchObject({status:400,message:'La fecha de fin debe ser igual o posterior a la fecha de inicio'});
+    await expect(save({enabled:true,startsOn:'2026-12-21',endsOn:null})).rejects.toMatchObject({status:400,message:'Para habilitar la generación indica la fecha de inicio y la de fin'});
+    await expect(save({enabled:true,startsOn:null})).rejects.toMatchObject({status:400,message:'Para habilitar la generación indica la fecha de inicio y la de fin'});
+    expect(await fixture.client().sessionOperationalConfig.findUniqueOrThrow({where:{id:1}})).toEqual(before);
+  });
+  it('el DTO de configuración rechaza fechas que no existen en ambos extremos',async()=>{
+    const validate=(patch:Partial<OperationalConfigDto>)=>new ValidationPipe({transform:true,whitelist:true,forbidNonWhitelisted:true})
+      .transform({enabled:true,startsOn:'2028-02-28',endsOn:'2028-02-29',expectedVersion:1,reason:'Prueba',...patch},{type:'body',metatype:OperationalConfigDto});
+    await expect(validate({startsOn:'2027-02-29'})).rejects.toMatchObject({status:400});
+    await expect(validate({endsOn:'2027-02-29'})).rejects.toMatchObject({status:400});
+    await expect(validate({endsOn:'2028-02-29T00:00:00Z'})).rejects.toMatchObject({status:400});
+    await expect(validate({})).resolves.toMatchObject({endsOn:'2028-02-29'});
+  });
+  it('sin fin de turno pide configurarlo en tuteo',async()=>{
+    const db=fixture.client();
+    await db.shift.update({where:{id:1},data:{endTime:null}});
+    try{
+      await clock.set(new Date('2026-11-23T12:00:00Z'),0);
+      journal.forgetMaterialized(fixture.schema);
+      await expect(journal.materialize(db,fixture.schema,'2026-11-23')).rejects.toThrow('Configura el fin del turno antes de generar los partes');
+    }finally{await db.shift.update({where:{id:1},data:{endTime:new Date('1970-01-01T08:40Z')}});}
   });
 });

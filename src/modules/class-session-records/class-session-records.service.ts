@@ -1,5 +1,5 @@
 import { availabilityWeekday } from './session-week';
-import { hasOpenRequest, notifyDocumentPending } from './replacement-followup';
+import { closeCoverageProposals, hasOpenRequest, lima, limaDate, notifyDocumentPending, notifyReplacementTeacher } from './replacement-followup';
 import { enforceBlockTimes, timingResult } from './session-timing';
 import { signalNotificationRecipients } from '../operations/notification-signal';
 import {
@@ -59,7 +59,7 @@ export class ClassSessionRecordsService {
       selected === 'public' ||
       selected === 'core_schema'
     ) {
-      throw new ForbiddenException('Seleccione un proceso académico operativo');
+      throw new ForbiddenException('Selecciona un proceso académico operativo');
     }
     await this.schemas.assertAvailable(selected);
     // JwtStrategy validates the signed schema, active account and revocation.
@@ -697,11 +697,15 @@ export class ClassSessionRecordsService {
         orderBy: { id: 'desc' },
       }),
     ]);
+    const grantAccounts = grants.length
+      ? await client.user.findMany({ where: { id: { in: [...new Set(grants.map((g) => g.accountId))] } }, select: { id: true, email: true, role: true } })
+      : [];
+    const grantAccount = new Map(grantAccounts.map((u) => [u.id, u]));
     return {
       ...record,
       coverages,
       reviews,
-      grants,
+      grants: grants.map((g) => ({ ...g, accountEmail: grantAccount.get(g.accountId)?.email ?? null, accountRole: grantAccount.get(g.accountId)?.role ?? null })),
       ...(actor.role === Role.ADMIN ? { eligibleGrantAccounts: await client.user.findMany({ where: { isActive:true, OR:[...(record.monitorAccountId ? [{ id:record.monitorAccountId, role:String(Role.MONITOR) }] : []), ...(record.supervisorId ? [{ role:String(Role.SUPERVISOR), supervisor:{ id:record.supervisorId } }] : [])] }, select:{ id:true,email:true,role:true } }) } : {}),
       completeness: this.completeness(record),
       reviewStatus:
@@ -729,10 +733,14 @@ export class ClassSessionRecordsService {
     return this.transaction(client,actor.schema,async tx=>{
       await this.lock(tx,id);const record=await this.authorizeRecord(tx,actor,id,true);
       this.version(record,dto.expectedVersion);this.reason(dto.reason);
-      const description=`${record.snapshot && (record.snapshot as Prisma.JsonObject).className} · ${(record.snapshot as Prisma.JsonObject).course} · ${record.scheduledStart.toISOString()}–${record.scheduledEnd.toISOString()}. ${dto.reason}`;
-      await this.notifyRecord(tx,actor,record,'emergency.requested',`emergency:${record.version}`,description,false);
+      const snapshot=(record.snapshot??{}) as {className?:string;course?:string};
+      // El motivo se conserva en el título (PLAN §1.1); horas de Lima, nunca ISO.
+      const description=`Emergencia en ${snapshot.className??'Aula'} · ${snapshot.course??'Curso'} · ${record.period}º bloque (${lima(record.scheduledStart)}–${lima(record.scheduledEnd)}): ${dto.reason.trim()}`;
+      // Mismo motivo normalizado = reintento (doble clic); otro motivo = aviso nuevo.
+      const intent=createHash('sha256').update(dto.reason.trim().replace(/\s+/g,' ').toLowerCase()).digest('hex').slice(0,12);
+      const {duplicate,notified}=await this.notifyRecord(tx,actor,record,'emergency.requested',`emergency:${record.version}:${intent}`,description,false);
       await this.audit(tx,actor,id,'EMERGENCY_REQUESTED',null,{reason:dto.reason},dto.reason);
-      return {recordId:id,requested:true};
+      return {recordId:id,requested:true as const,duplicate,notified};
     });
   }
 
@@ -845,6 +853,7 @@ export class ClassSessionRecordsService {
     event: 'PROPOSED' | 'RESOLVED' | 'MONITOR_SUBSTITUTION',
     actor: SessionActor,
   ) {
+    if (event === 'RESOLVED') await closeCoverageProposals(tx, schema, [coverage.id]);
     const recipients = await this.activeAdmins();
     if (record.supervisorId) {
       const supervisor = await tx.supervisor.findUnique({
@@ -858,11 +867,8 @@ export class ClassSessionRecordsService {
     if (event === 'RESOLVED' && requester?.id)
       recipients.push({ id: requester.id, origin: requester.origin });
     if (event === 'PROPOSED' && coverage.kind === 'TEACHER') {
-      const minute = (d: Date) => new Date(+d - 5 * 3600000).getUTCHours() * 60 + new Date(+d - 5 * 3600000).getUTCMinutes();
-      const blocks = [{ start: record.scheduledStart.toISOString(), end: record.scheduledEnd.toISOString(), startMinute: minute(record.scheduledStart), endMinute: minute(record.scheduledEnd) }];
-      const eligible = await tx.$queryRaw<{ id: string }[]>`SELECT u.id FROM teachers person JOIN users u ON u.id=person.user_id WHERE u.is_active AND u.role='profesor' AND person.id IS DISTINCT FROM ${record.titularTeacherId}::uuid ${teacherAvailabilitySql(record.date.toISOString().slice(0,10), blocks, record.courseId, [record.id], record.academicDate?.toISOString().slice(0,10))}`;
       const coordinators = await tx.$queryRaw<{ id: string }[]>`SELECT u.id FROM users u LEFT JOIN teachers t ON t.user_id=u.id WHERE u.is_active AND (u.role='coordinador' OR u.role=${'coordinador-' + record.courseId} OR (t.is_coordinator AND t.course_id=${record.courseId}))`;
-      recipients.push(...[...eligible, ...coordinators].map(({id}) => ({id, origin: schema})));
+      recipients.push(...coordinators.map(({id}) => ({id, origin: schema})));
     }
     const unique = [
       ...new Map(
@@ -889,8 +895,8 @@ export class ClassSessionRecordsService {
           : `Reemplazo ${result}`;
     const message =
       event === 'MONITOR_SUBSTITUTION'
-        ? `${title}: ${snapshot.course ?? 'Curso'} · ${snapshot.className ?? 'Aula'} · ${record.period}º bloque · ${record.date.toISOString().slice(0, 10)}. No cambia la cuenta ni el aula.`
-        : `${title}: ${snapshot.course ?? 'Curso'} · ${snapshot.className ?? 'Aula'} · ${record.period}º bloque · ${record.date.toISOString().slice(0, 10)}. La autorización no confirma el dictado.`;
+        ? `${title}: ${snapshot.course ?? 'Curso'} · ${snapshot.className ?? 'Aula'} · ${record.period}º bloque · ${limaDate(record.date)}. No cambia la cuenta ni el aula.`
+        : `${title}: ${snapshot.course ?? 'Curso'} · ${snapshot.className ?? 'Aula'} · ${record.period}º bloque · ${limaDate(record.date)}. La autorización no confirma el dictado.`;
     // Solo administración aprueba: su aviso dice por qué debe intervenir y dónde.
     const requested =
       event === 'PROPOSED' && coverage.kind === 'TEACHER'
@@ -905,7 +911,7 @@ export class ClassSessionRecordsService {
     const adminMessage =
       adminTitle === title
         ? message
-        : `${snapshot.course ?? 'Curso'} · ${snapshot.className ?? 'Aula'} · ${record.period}º bloque · ${record.date.toISOString().slice(0, 10)}. Apruébalo o recházalo en Solicitudes; el documento del titular puede adjuntarse después.`;
+        : `${snapshot.course ?? 'Curso'} · ${snapshot.className ?? 'Aula'} · ${record.period}º bloque · ${limaDate(record.date)}. Apruébalo o recházalo en Solicitudes; el documento del titular puede adjuntarse después.`;
     const kind =
       event === 'PROPOSED'
         ? 'part.replacement.proposed'
@@ -988,7 +994,7 @@ export class ClassSessionRecordsService {
         : event === 'UPDATED'
           ? 'Nota privada corregida'
           : 'Nota privada retirada';
-    const message = `${title} · ${context.date.toISOString().slice(0, 10)} · turno ${context.shiftId}. No se envía al monitor.`;
+    const message = `${title} · ${limaDate(context.date)} · turno ${context.shiftId}. No se envía al monitor.`;
     const kind = 'part.monitor.note';
     const dedupe = `${schema}:monitor-note:${noteId}:${event.toLowerCase()}:${version}`;
     await tx.$executeRaw`INSERT INTO public.operation_notifications(recipient_id,recipient_origin,process_schema,kind,title,message,dedupe_key)
@@ -1011,9 +1017,13 @@ export class ClassSessionRecordsService {
     }
     const unique = [...new Map(recipients.filter(r => r.id !== actor.id || r.origin !== actor.origin).map(r => [r.origin + ':' + r.id, r])).values()];
     const dedupe = `${actor.schema}:part:${record.id}:${stage}`;
-    const message = `${record.date.toISOString().slice(0, 10)} · bloque ${record.period}. Consulta el estado vigente; el aviso no confirma ejecución ni incluye texto privado.`;
-    await tx.$executeRaw`INSERT INTO public.operation_notifications(recipient_id,recipient_origin,process_schema,kind,title,message,dedupe_key) SELECT x.id::uuid,x.origin,${actor.schema},${'part.' + kind},${title},${message},${dedupe} FROM jsonb_to_recordset(${JSON.stringify(unique)}::jsonb) x(id text,origin text) ON CONFLICT(recipient_id,recipient_origin,dedupe_key) DO NOTHING`;
+    const message = `${limaDate(record.date)} · bloque ${record.period}. Consulta el estado vigente; el aviso no confirma ejecución ni incluye texto privado.`;
+    const [{ duplicate }] = unique.length
+      ? await tx.$queryRaw<{ duplicate: boolean }[]>`SELECT EXISTS(SELECT 1 FROM public.operation_notifications n JOIN jsonb_to_recordset(${JSON.stringify(unique)}::jsonb) x(id text,origin text) ON n.recipient_id=x.id::uuid AND n.recipient_origin=x.origin WHERE n.dedupe_key=${dedupe}) AS duplicate`
+      : [{ duplicate: false }];
+    const notified = await tx.$executeRaw`INSERT INTO public.operation_notifications(recipient_id,recipient_origin,process_schema,kind,title,message,dedupe_key) SELECT x.id::uuid,x.origin,${actor.schema},${'part.' + kind},${title},${message},${dedupe} FROM jsonb_to_recordset(${JSON.stringify(unique)}::jsonb) x(id text,origin text) ON CONFLICT(recipient_id,recipient_origin,dedupe_key) DO NOTHING`;
     await signalNotificationRecipients(tx, actor.schema, unique);
+    return { duplicate, notified };
   }
 
   async person(tx: SessionTx, kind: string, id: string, courseId?: number) {
@@ -1112,21 +1122,21 @@ export class ClassSessionRecordsService {
       dto.reason,
       async (tx, record, actor) => {
         if (email) {
+          // Resuelve la persona solo por correo; el diagnóstico de curso, cuenta y
+          // disponibilidad lo da assertPartTeacherAvailable (mismos textos que Solicitudes).
           const candidate = await tx.teacher.findFirst({
-            where: {
-              user: {
-                email: { equals: email, mode: 'insensitive' },
-                isActive: true,
-                role: String(Role.TEACHER),
-              },
-              courseId: record.courseId,
-            },
+            where: { user: { email: { equals: email, mode: 'insensitive' } } },
+            select: { id: true, user: { select: { role: true } } },
           });
-          if (!candidate || candidate.id === record.titularTeacherId)
+          if (!candidate || candidate.user.role !== String(Role.TEACHER))
             throw new BadRequestException(
-              'El correo no corresponde a un docente reemplazante activo del curso',
+              'El correo no corresponde a un docente registrado en este proceso',
             );
-          await assertPartTeacherAvailable(tx, record, candidate.id);
+          if (candidate.id === record.titularTeacherId)
+            throw new BadRequestException(
+              'Ese correo es del docente titular del bloque; indica a otra persona',
+            );
+          await assertPartTeacherAvailable(tx, record, candidate.id, actor.role !== Role.ADMIN);
           if (
             await tx.sessionCoverage.findFirst({
               where: {
@@ -1185,7 +1195,17 @@ export class ClassSessionRecordsService {
             coverage.operationId,
             'PENDING',
           );
-          if(dto.classState==='RN')return {classState:'RN',effectiveTeacherId:candidate.id,effectiveSnapshot:json({...record.effectiveSnapshot as Prisma.JsonObject,TEACHER:person})};
+          if (dto.classState === 'RN') {
+            await notifyReplacementTeacher(tx, actor.schema, [record], coverage, 'PROPOSED');
+            const replacement: Prisma.ClassSessionRecordUncheckedUpdateInput = {
+              classState: 'RN',
+              effectiveTeacherId: candidate.id,
+              effectiveSnapshot: json({ ...record.effectiveSnapshot as Prisma.JsonObject, TEACHER: person }),
+            };
+            // La propuesta no registra horas, pero cambiar a RN debe limpiar la marca residual.
+            timingResult(record, replacement, null, coverage.requestedAt, actor);
+            return replacement;
+          }
           return {};
         }
         if (
@@ -1285,7 +1305,9 @@ export class ClassSessionRecordsService {
               throw new BadRequestException(
                 state === 'RE'
                   ? 'Supervisión debe registrar el reemplazo de emergencia'
-                  : 'Administración debe registrar el reemplazo normal',
+                  : actor.role === Role.ADMIN
+                    ? 'Registra el reemplazo normal desde “Registrar reemplazo” o indica el correo del reemplazante'
+                    : 'Para marcar RN escribe el correo del docente reemplazante; administración aprobará la propuesta',
               );
           }
         }
@@ -1351,7 +1373,7 @@ export class ClassSessionRecordsService {
             });
             if (!coverage)
               throw new BadRequestException(
-                'Declare una cobertura o solicitud de emergencia antes de registrar al reemplazante',
+                'Declara una cobertura o solicitud de emergencia antes de registrar al reemplazante',
               );
           }
           data[field] = personId;
