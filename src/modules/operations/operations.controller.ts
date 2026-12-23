@@ -229,16 +229,21 @@ export class OperationsController {
       let chain = Promise.resolve();
       const records = new Map<number, number>();
       let snapshot = false;
-      const state = this.modules.get(RequestContext, { strict: false }).require();
+      const requestContext = this.modules.get(RequestContext, { strict: false });
+      const state = requestContext.require();
       const fail = () => {
         if (!active) return;
         subscriber.next({ type: 'context-changed', data: { refresh: true } });
         subscriber.complete();
       };
-      const enqueue = (work: () => Promise<void>) => { chain = chain.then(async () => { if (active) await work(); }).catch(fail); };
+      // Las señales llegan desde el listener compartido, fuera de esta petición. Sin restaurar
+      // su contexto, validar la sesión falla y cada guardado cierra el stream de todos.
+      const enqueue = (work: () => Promise<void>) => { chain = chain.then(() => requestContext.run(state, async () => { if (active) await work(); })).catch(fail); };
       let unsubscribe = () => {};
       enqueue(async () => {
         const ctx = await this.service.contexts.get(req.user);
+        // El cliente pudo irse durante la espera: suscribirse ahora dejaría la petición retenida.
+        if (!active) return;
         const validate = async () => {
           const runtime = await this.modules.get(RuntimeConfigService, { strict: false }).getCurrent();
           const selected = req.user.role === String(Role.ADMIN) ? runtime?.schemaRouting.adminSchema : runtime?.schemaRouting.userSchema;
@@ -252,7 +257,8 @@ export class OperationsController {
           const data = await this.service.notifications(req.user, { page: 1, limit: 20 });
           if (active) subscriber.next({ type: 'notifications', data: { ...data, context: { accountId: ctx.user.id, role: parseCoordinatorRole(ctx.user.role).isCoordinator ? Role.COORDINATOR : ctx.user.role, process: ctx.schema } } });
         };
-        const subscription = this.service.changes.subscribe((event) => {
+        // Al apagar se cierran los streams; si no, el servidor espera hasta que Docker lo mata.
+        const subscription = this.service.changes.subscribe({ complete: () => subscriber.complete(), next: (event) => {
           if (event.transportDown) { subscriber.next({type:'stream-unavailable',data:{retry:true}}); subscriber.complete(); return; }
           if ((event.schema !== ctx.schema && !event.resync) || (event.recipientId !== '*' && (event.recipientId !== ctx.user.id || event.origin !== ctx.actor.origin))) return;
           if (event.recordId) records.set(event.recordId, event.version ?? 0);
@@ -272,7 +278,7 @@ export class OperationsController {
               if (active && (permitted.length || event.resync)) subscriber.next({ type: 'parts-changed', data: { accountId: ctx.user.id, process: ctx.schema, records: permitted, resync: Boolean(event.resync) } });
             });
           }, 75);
-        });
+        } });
         unsubscribe = () => subscription.unsubscribe();
         await this.service.listenerReady;
         if (!active) return;

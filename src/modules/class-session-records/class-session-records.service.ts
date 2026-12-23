@@ -114,7 +114,8 @@ export class ClassSessionRecordsService {
     client: PrismaClient,
     schema: string,
     work: (tx: SessionTx) => Promise<T>,
-    timeout = 5000,
+    // Con carga alta hubo transacciones de 5 a 9 s: es preferible esperar a perder el guardado.
+    timeout = 15000,
   ): Promise<T> {
     assertSchemaName(schema);
     // PrismaPg qualifies ORM queries, not raw SQL. Pin the path on this transaction only.
