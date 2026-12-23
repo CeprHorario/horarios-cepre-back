@@ -793,11 +793,11 @@ export class ClassSessionRecordsService {
       await this.lock(tx,id);const record=await this.authorizeRecord(tx,actor,id,true);
       this.version(record,dto.expectedVersion);this.reason(dto.reason);
       const snapshot=(record.snapshot??{}) as {className?:string;course?:string};
-      // El motivo se conserva en el título (PLAN §1.1); horas de Lima, nunca ISO.
-      const description=`Emergencia en ${snapshot.className??'Aula'} · ${snapshot.course??'Curso'} · ${record.period}º bloque (${lima(record.scheduledStart)}–${lima(record.scheduledEnd)}): ${dto.reason.trim()}`;
+      // El título admite 160 caracteres y el motivo, 2000: el motivo va en el mensaje. Horas de Lima, nunca ISO.
+      const description=`Emergencia en ${snapshot.className??'Aula'} · ${snapshot.course??'Curso'} · ${record.period}º bloque (${lima(record.scheduledStart)}–${lima(record.scheduledEnd)})`.slice(0,160);
       // Mismo motivo normalizado = reintento (doble clic); otro motivo = aviso nuevo.
       const intent=createHash('sha256').update(dto.reason.trim().replace(/\s+/g,' ').toLowerCase()).digest('hex').slice(0,12);
-      const {duplicate,notified}=await this.notifyRecord(tx,actor,record,'emergency.requested',`emergency:${record.version}:${intent}`,description,false);
+      const {duplicate,notified}=await this.notifyRecord(tx,actor,record,'emergency.requested',`emergency:${record.version}:${intent}`,description,false,undefined,`Motivo: ${dto.reason.trim()}`);
       await this.audit(tx,actor,id,'EMERGENCY_REQUESTED',null,{reason:dto.reason},dto.reason);
       return {recordId:id,requested:true as const,duplicate,notified};
     });
@@ -1119,7 +1119,7 @@ export class ClassSessionRecordsService {
     return unique;
   }
 
-  async notifyRecord(tx: SessionTx, actor: SessionActor, record: ClassSessionRecord, kind: string, stage: string, title: string, includeMonitor: boolean, beneficiary?: string) {
+  async notifyRecord(tx: SessionTx, actor: SessionActor, record: ClassSessionRecord, kind: string, stage: string, title: string, includeMonitor: boolean, beneficiary?: string, detail = 'Consulta el estado vigente; el aviso no confirma ejecución ni incluye texto privado.') {
     const admins = await this.prisma.getClientForSchema('core_schema').user.findMany({ where: { role: String(Role.ADMIN), isActive: true }, select: { id: true } });
     const recipients = admins.map(({ id }) => ({ id, origin: 'core_schema' }));
     if (record.supervisorId) {
@@ -1131,7 +1131,7 @@ export class ClassSessionRecordsService {
     }
     const unique = [...new Map(recipients.filter(r => r.id !== actor.id || r.origin !== actor.origin).map(r => [r.origin + ':' + r.id, r])).values()];
     const dedupe = `${actor.schema}:part:${record.id}:${stage}`;
-    const message = `${limaDate(record.date)} · bloque ${record.period}. Consulta el estado vigente; el aviso no confirma ejecución ni incluye texto privado.`;
+    const message = `${limaDate(record.date)} · bloque ${record.period}. ${detail}`;
     const [{ duplicate }] = unique.length
       ? await tx.$queryRaw<{ duplicate: boolean }[]>`SELECT EXISTS(SELECT 1 FROM public.operation_notifications n JOIN jsonb_to_recordset(${JSON.stringify(unique)}::jsonb) x(id text,origin text) ON n.recipient_id=x.id::uuid AND n.recipient_origin=x.origin WHERE n.dedupe_key=${dedupe}) AS duplicate`
       : [{ duplicate: false }];

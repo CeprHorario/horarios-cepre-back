@@ -886,9 +886,9 @@ suite('Partes integrados (JWT + guards + PostgreSQL)', () => {
     const hhmm = (d: Date) => new Date(+d - 5 * 3600000).toISOString().slice(11, 16);
     const [y, m, d] = r.date.toISOString().slice(0, 10).split('-');
     expect(sent[0].title).toBe(
-      `Emergencia en B-101 · Matemática · ${r.period}º bloque (${hhmm(r.scheduledStart)}–${hhmm(r.scheduledEnd)}): QA uno`,
+      `Emergencia en B-101 · Matemática · ${r.period}º bloque (${hhmm(r.scheduledStart)}–${hhmm(r.scheduledEnd)})`,
     );
-    expect(sent[0].message.startsWith(`${d}/${m}/${y} · bloque ${r.period}.`)).toBe(true);
+    expect(sent[0].message).toBe(`${d}/${m}/${y} · bloque ${r.period}. Motivo: QA uno`);
     for (const n of sent) expect(`${n.title} ${n.message}`).not.toMatch(/\d{4}-\d{2}-\d{2}|T\d{2}:\d{2}|Z\b/);
     expect(await send('QA dos')).toMatchObject({ duplicate: false, notified: 2 });
     expect(await notices()).toHaveLength(4);
@@ -901,6 +901,10 @@ suite('Partes integrados (JWT + guards + PostgreSQL)', () => {
     await db().classSessionRecord.update({ where: { id: r.id }, data: { supervisorId: other.id } });
     expect(await send('QA dos')).toMatchObject({ duplicate: true, notified: 1 });
     expect((await notices()).filter(n => n.recipient_id === actor('otherSupervisor').userId)).toHaveLength(1);
+    // El motivo más largo permitido llega completo; en el título (160) daba error 500.
+    const long = 'x'.repeat(2000);
+    expect(await send(long)).toMatchObject({ duplicate: false, notified: 2 });
+    expect((await notices()).filter((n) => n.message.endsWith(`Motivo: ${long}`))).toHaveLength(2);
     // Sin destinatarios activos: no es un duplicado.
     await db().classSessionRecord.update({ where: { id: r.id }, data: { supervisorId: null } });
     const core = fixture.coreSchema;
