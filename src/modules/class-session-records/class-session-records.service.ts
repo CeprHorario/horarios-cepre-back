@@ -832,7 +832,6 @@ export class ClassSessionRecordsService {
             }
           : {}),
       };
-      const origin=await tx.class.findUniqueOrThrow({where:{id:record.classId}});
       const minute=(value:Date)=>{const d=new Date(+value-5*3600000);return d.getUTCHours()*60+d.getUTCMinutes();};
       const covered = [record];
       for (const other of new Set((query.recordIds ?? '').split(',').filter(Boolean).map(Number))) {
@@ -902,11 +901,11 @@ export class ClassSessionRecordsService {
         >`SELECT count(*)::int AS total ${from}`;
         return { data, total, page: query.page, limit: query.limit };
       }
-      const monitors=await tx.$queryRaw<{id:string}[]>`SELECT m.id FROM monitors m JOIN classes cl ON cl.monitor_id=m.id WHERE cl.area_id=${origin.areaId} AND m.id IS DISTINCT FROM ${record.titularMonitorId}::uuid
+      const monitors=await tx.$queryRaw<{id:string}[]>`SELECT m.id FROM monitors m JOIN classes cl ON cl.monitor_id=m.id WHERE m.id IS DISTINCT FROM ${record.titularMonitorId}::uuid
         AND (${query.sameTurn??false} OR cl.shift_id<>${record.shiftId})
         AND NOT EXISTS(SELECT 1 FROM replacement_requests rr WHERE rr.replacement_user_id=m.user_id AND rr.status='APPROVED' AND rr.subject_role='monitor' AND rr.date=${record.date}::date AND rr.class_id<>${record.classId}::uuid)
         AND NOT EXISTS(SELECT 1 FROM session_coverages cv JOIN class_session_records cr ON cr.id=cv.record_id WHERE cv.monitor_id=m.id AND cv.status='AUTHORIZED' AND cr.date=${record.date}::date AND cr.class_id<>${record.classId}::uuid)`;
-      const monitorWhere={user,id:{in:monitors.map(m=>m.id)},classes:{areaId:origin.areaId,...(query.shiftId?{shiftId:query.shiftId}:{})}};
+      const monitorWhere={user,id:{in:monitors.map(m=>m.id)},...(query.shiftId?{classes:{shiftId:query.shiftId}}:{})};
       const options = {
         skip: (query.page - 1) * query.limit,
         take: query.limit,

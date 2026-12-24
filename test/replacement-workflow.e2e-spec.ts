@@ -39,7 +39,9 @@ suite('Circuito de reemplazos con permiso final del administrador',()=>{
   monitorId=(await db().monitor.create({data:{userId:f.principals.monitor.userId,supervisorId:f.supervisorId}})).id;
   replacementMonitorId=(await db().monitor.create({data:{userId:f.principals.otherMonitor.userId,supervisorId:f.supervisorId}})).id;
   await db().class.update({where:{id:f.classId},data:{monitorId}});
-  await db().class.create({data:{name:'Salón candidato otro turno',idSede:1,areaId:1,shiftId:2,monitorId:replacementMonitorId}});
+  // Solo importa el turno: el reemplazante pertenece a otra área en todo el flujo.
+  const otherArea=await db().area.create({data:{id:902,name:'Otra área'}});
+  await db().class.create({data:{name:'Salón candidato otro turno',idSede:1,areaId:otherArea.id,shiftId:2,monitorId:replacementMonitorId}});
   teacherId=(await db().teacher.create({data:{userId:f.principals.teacher.userId,courseId:1,jobStatus:'FullTime'}})).id;
   teacherReplacement=await account('docente-reemplazante','profesor');const candidate=await db().teacher.create({data:{userId:teacherReplacement.userId,courseId:1,jobStatus:'FreeTime'}});
   await db().teacherAvailability.create({data:{teacherId:candidate.id,weekday,startMinute:0,endMinute:1440}});
@@ -60,6 +62,15 @@ suite('Circuito de reemplazos con permiso final del administrador',()=>{
  },120000);
  afterAll(async()=>{await f.pg.query('DELETE FROM public.operation_notifications WHERE process_schema=$1',[f.schema]);await f.pg.query('DELETE FROM public.admission_processes WHERE name=$1',[f.schema]);await f.pg.query('DELETE FROM core_schema.users WHERE id=$1',[f.principals.admin?.userId]);await f.close();});
 
+ it('ofrece monitores de otra área y otro turno; los del mismo turno exigen la excepción',async()=>{
+  const search=(patch:object={})=>run(f.principals.monitor,p=>service.candidates(p,{date,classId:f.classId,hours:'1,2',page:1,...patch})).then(r=>r.data.map(p=>p.id));
+  expect(await search()).toEqual([f.principals.otherMonitor.userId]);
+  expect(await search({sameTurn:true})).toEqual(expect.arrayContaining([f.principals.otherMonitor.userId,sameShift.userId]));
+  const [record]=await db().classSessionRecord.findMany({where:{classId:f.classId},orderBy:{id:'asc'}});
+  const people=(patch:object={})=>run(f.principals.supervisor,p=>records.people(p,record.id,{kind:'MONITOR',page:1,limit:20,...patch} as never)).then(r=>r.data.map(p=>p.id));
+  expect(await people()).toEqual([replacementMonitorId]);
+  expect(await people({shiftId:1})).toEqual([]);
+ });
  it('monitor → supervisor → admin: no aplica antes del permiso final y conserva la cuenta del salón',async()=>{
   monitorRequest=await create(f.principals.monitor,draft(f.principals.otherMonitor.userId));expect(monitorRequest.status).toBe('PENDING');
   await expect(decide(f.principals.admin,monitorRequest,'APPROVED')).rejects.toMatchObject({status:403});

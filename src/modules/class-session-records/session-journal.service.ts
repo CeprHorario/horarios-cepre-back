@@ -696,8 +696,8 @@ export class SessionJournalService {
             if(dto.kind==='TEACHER'&&(r.actualStart||r.actualEnd))throw new ConflictException('El bloque ya tiene horas registradas; requiere una corrección administrativa');
           }
           if(dto.kind==='MONITOR'){
-            const [origin,candidate]=await Promise.all([tx.class.findUniqueOrThrow({where:{id:r.classId}}),tx.monitor.findUnique({where:{id:dto.personId},include:{classes:true}})]);
-            if(!candidate?.classes||candidate.classes.areaId!==origin.areaId)throw new BadRequestException('El monitor reemplazante debe pertenecer a la misma área');
+            const candidate=await tx.monitor.findUnique({where:{id:dto.personId},include:{classes:true}});
+            if(!candidate?.classes)throw new BadRequestException('El monitor reemplazante debe tener un aula asignada');
           }
           const person = await this.records.person(
             tx,

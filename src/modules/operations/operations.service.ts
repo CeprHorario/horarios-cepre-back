@@ -568,7 +568,7 @@ export class OperationsService implements OnModuleInit, OnModuleDestroy {
       work.subjectRole === 'profesor'
         ? teacherAvailabilitySql(date, work.blocks, work.courseId)
         : work.subjectRole === 'monitor'
-          ? Prisma.sql`${work.sameTurn ? Prisma.empty : Prisma.sql`AND owned.shift_id<>${work.shiftId}`} AND owned.area_id=${work.areaId}
+          ? Prisma.sql`${work.sameTurn ? Prisma.empty : Prisma.sql`AND owned.shift_id<>${work.shiftId}`}
       AND (${work.sameTurn ?? false} OR NOT EXISTS(SELECT 1 FROM schedules s JOIN hour_sessions h ON h.id=s.hour_session_id CROSS JOIN jsonb_array_elements(${json}::jsonb) b WHERE s.class_id=owned.id AND s.weekday::text IN (${['SUNDAY','MONDAY','TUESDAY','WEDNESDAY','THURSDAY','FRIDAY','SATURDAY'][new Date(date).getUTCDay()]},${availabilityWeekday(date)}) AND (EXTRACT(HOUR FROM h.start_time)*60+EXTRACT(MINUTE FROM h.start_time))<(b->>'endMinute')::int AND (EXTRACT(HOUR FROM h.end_time)*60+EXTRACT(MINUTE FROM h.end_time))>(b->>'startMinute')::int))
       AND NOT EXISTS(SELECT 1 FROM replacement_requests one WHERE one.status='APPROVED' AND one.subject_role='monitor' AND one.date=${new Date(date)}::date AND one.replacement_user_id=u.id AND one.class_id IS DISTINCT FROM ${work.classId}::uuid)
       AND NOT EXISTS(SELECT 1 FROM session_coverages cv JOIN class_session_records rec ON rec.id=cv.record_id WHERE cv.kind='MONITOR' AND cv.monitor_id=person.id AND cv.status='AUTHORIZED' AND rec.date=${new Date(date)}::date AND rec.class_id IS DISTINCT FROM ${work.classId}::uuid)
