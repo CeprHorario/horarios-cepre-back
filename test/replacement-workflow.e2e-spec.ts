@@ -63,7 +63,7 @@ suite('Circuito de reemplazos con permiso final del administrador',()=>{
  afterAll(async()=>{await f.pg.query('DELETE FROM public.operation_notifications WHERE process_schema=$1',[f.schema]);await f.pg.query('DELETE FROM public.admission_processes WHERE name=$1',[f.schema]);await f.pg.query('DELETE FROM core_schema.users WHERE id=$1',[f.principals.admin?.userId]);await f.close();});
 
  it('ofrece monitores de otra área y otro turno; los del mismo turno exigen la excepción',async()=>{
-  const search=(patch:object={})=>run(f.principals.monitor,p=>service.candidates(p,{date,classId:f.classId,hours:'1,2',page:1,...patch})).then(r=>r.data.map(p=>p.id));
+  const search=(patch:object={})=>run(f.principals.monitor,p=>service.candidates(p,{kind:'NORMAL',date,classId:f.classId,hours:'1,2',page:1,...patch})).then(r=>r.data.map(p=>p.id));
   expect(await search()).toEqual([f.principals.otherMonitor.userId]);
   expect(await search({sameTurn:true})).toEqual(expect.arrayContaining([f.principals.otherMonitor.userId,sameShift.userId]));
   const [record]=await db().classSessionRecord.findMany({where:{classId:f.classId},orderBy:{id:'asc'}});
